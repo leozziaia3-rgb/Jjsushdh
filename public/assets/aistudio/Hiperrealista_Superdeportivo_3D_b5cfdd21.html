@@ -1,0 +1,3208 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Hypercar Studio</title>
+  <!-- Import map para Three.js r160 y utilidades de cámara/posprocesado -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+  <style>
+    /* Lienzo puro sin barras, cursores extras ni fondo distractor */
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #050608;
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      opacity: 0;
+      transition: opacity 0.7s cubic-bezier(0.22, 1, 0.36, 1);
+      cursor: grab;
+    }
+    canvas:active {
+      cursor: grabbing;
+    }
+    canvas.ready {
+      opacity: 1;
+    }
+  </style>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+/**
+ * ============================================================================
+ * 1. UTILIDADES MATEMÁTICAS, SPLINES Y CONSTRUCCIÓN DE SUPERFICIES CLASE-A
+ * ============================================================================
+ * Coordenadas del vehículo (en metros reales):
+ *   +Z = Frente (splitter) | -Z = Trasera (difusor/escapes)
+ *   +Y = Arriba            |  Y = 0 plano de contacto de neumáticos
+ *   +X = Derecha           | -X = Izquierda (simetría exacta especular)
+ */
+
+// Constantes dimensionales exactas (hypercar de motor central)
+const DIM = {
+  Z_FRONT_AXLE: 1.36,
+  Z_REAR_AXLE: -1.34,
+  X_WHEEL_F: 0.835,
+  X_WHEEL_R: 0.855,
+  R_TIRE_F: 0.340,
+  R_TIRE_R: 0.362,
+  R_RIM_F: 0.254,
+  R_RIM_R: 0.268,
+  W_TIRE_F: 0.265,
+  W_TIRE_R: 0.335,
+  R_ARCH_F: 0.376,   // Holgura real de 36 mm sobre neumático delantero
+  R_ARCH_R: 0.398,   // Holgura real de 36 mm sobre neumático trasero
+  AXLE_DROP: 0.004   // Compresión estática mínima por peso real
+};
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (e0, e1, x) => {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+
+// Evaluador Catmull-Rom 1D sobre puntos [[z0, v0], [z1, v1], ...] ordenados
+function evalSpline1D(pts, z) {
+  const n = pts.length;
+  if (z <= pts[0][0]) return pts[0][1];
+  if (z >= pts[n - 1][0]) return pts[n - 1][1];
+  let i = 0;
+  while (i < n - 2 && z > pts[i + 1][0]) i++;
+  const p0 = pts[Math.max(0, i - 1)];
+  const p1 = pts[i];
+  const p2 = pts[i + 1];
+  const p3 = pts[Math.min(n - 1, i + 2)];
+  const t = clamp((z - p1[0]) / Math.max(1e-6, p2[0] - p1[0]), 0, 1);
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return 0.5 * (
+    (2 * p1[1]) +
+    (-p0[1] + p2[1]) * t +
+    (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 +
+    (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3
+  );
+}
+
+// Evaluador Catmull-Rom 3D para curvas espaciales
+function makeCurve3(arr) {
+  return new THREE.CatmullRomCurve3(arr.map(p => new THREE.Vector3(p[0], p[1], p[2])), false, 'centripetal');
+}
+
+/**
+ * Construye una malla BufferGeometry desde una grilla paramétrica (u, v) ∈ [0..1]^2.
+ * Regla de orientación de la mano derecha: normal ≈ (dP/du) × (dP/dv).
+ * flip = true invierte las normales si es necesario.
+ */
+function buildSurface(uSegs, vSegs, evalFn, flip = false) {
+  const cols = uSegs + 1;
+  const rows = vSegs + 1;
+  const positions = new Float32Array(cols * rows * 3);
+  const uvs = new Float32Array(cols * rows * 2);
+  const indices = new Uint32Array(uSegs * vSegs * 6);
+
+  let pi = 0;
+  let ti = 0;
+  for (let iv = 0; iv <= vSegs; iv++) {
+    const v = iv / vSegs;
+    for (let iu = 0; iu <= uSegs; iu++) {
+      const u = iu / uSegs;
+      const p = evalFn(u, v);
+      positions[pi++] = p[0];
+      positions[pi++] = p[1];
+      positions[pi++] = p[2];
+      // Permitir UV personalizada opcional en índices [3,4]
+      uvs[ti++] = p.length > 3 ? p[3] : u;
+      uvs[ti++] = p.length > 4 ? p[4] : v;
+    }
+  }
+
+  let ii = 0;
+  for (let iv = 0; iv < vSegs; iv++) {
+    for (let iu = 0; iu < uSegs; iu++) {
+      const a = iv * cols + iu;
+      const b = a + 1;
+      const d = (iv + 1) * cols + iu;
+      const c = d + 1;
+      if (!flip) {
+        indices[ii++] = a; indices[ii++] = b; indices[ii++] = d;
+        indices[ii++] = b; indices[ii++] = c; indices[ii++] = d;
+      } else {
+        indices[ii++] = a; indices[ii++] = d; indices[ii++] = b;
+        indices[ii++] = b; indices[ii++] = d; indices[ii++] = c;
+      }
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setIndex(new THREE.BufferAttribute(indices, 1));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Clona una geometría reflejándola en X (izquierda/derecha) e invirtiendo
+ * el orden de índices para conservar normales hacia afuera sin artefactos.
+ */
+function mirrorGeoX(srcGeo) {
+  const geo = srcGeo.clone();
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    pos.setX(i, -pos.getX(i));
+  }
+  pos.needsUpdate = true;
+  if (geo.index) {
+    const idx = geo.index.array;
+    for (let i = 0; i < idx.length; i += 3) {
+      const tmp = idx[i + 1];
+      idx[i + 1] = idx[i + 2];
+      idx[i + 2] = tmp;
+    }
+    geo.index.needsUpdate = true;
+  } else {
+    const arr = pos.array;
+    for (let i = 0; i < arr.length; i += 9) {
+      for (let k = 0; k < 3; k++) {
+        const tmp = arr[i + 3 + k];
+        arr[i + 3 + k] = arr[i + 6 + k];
+        arr[i + 6 + k] = tmp;
+      }
+    }
+    pos.needsUpdate = true;
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// Helper para agregar un mesh y su espejo simétrico en X
+function addMirroredMesh(parent, geo, mat, name = '', cast = true, receive = true) {
+  const r = new THREE.Mesh(geo, mat);
+  r.castShadow = cast;
+  r.receiveShadow = receive;
+  if (name) r.name = name + '_R';
+  parent.add(r);
+
+  const l = new THREE.Mesh(mirrorGeoX(geo), mat);
+  l.castShadow = cast;
+  l.receiveShadow = receive;
+  if (name) l.name = name + '_L';
+  parent.add(l);
+  return [r, l];
+}
+
+// Envolvente matemática maestra del superdeportivo: todos los paneles comparten
+// exactamente estas curvas para un ajuste CAD con separaciones reales mínimas.
+const ENV_PTS = {
+  // Ancho máximo en hombros / aletas (half-width X)
+  xShoulder: [
+    [-2.14, 0.875], [-1.90, 0.968], [-1.62, 1.028], [-1.34, 1.045],
+    [-0.95, 1.028], [-0.55, 0.975], [-0.15, 0.885], [0.35, 0.892],
+    [0.82, 0.945], [1.12, 0.974], [1.36, 0.985], [1.66, 0.960],
+    [1.92, 0.892], [2.14, 0.775], [2.27, 0.540], [2.32, 0.300]
+  ],
+  // Cintura baja / canal aerodinámico profundo en puertas
+  xWaist: [
+    [-2.14, 0.840], [-1.82, 0.935], [-1.34, 1.025], [-0.82, 0.960],
+    [-0.38, 0.775], [0.05, 0.785], [0.55, 0.835], [0.95, 0.925],
+    [1.36, 0.965], [1.80, 0.895], [2.14, 0.735], [2.32, 0.280]
+  ],
+  // Ancho del faldón inferior / rocker panel
+  xSill: [
+    [-2.14, 0.805], [-1.72, 0.918], [-1.34, 0.960], [-0.85, 0.968],
+    [-0.25, 0.942], [0.45, 0.938], [0.95, 0.945], [1.36, 0.945],
+    [1.82, 0.878], [2.16, 0.720], [2.32, 0.260]
+  ],
+  // Altura cresta de hombros / aletas (Y)
+  yBelt: [
+    [-2.14, 0.855], [-1.84, 0.902], [-1.34, 0.942], [-0.86, 0.918],
+    [-0.36, 0.852], [0.22, 0.818], [0.76, 0.794], [1.08, 0.782],
+    [1.36, 0.772], [1.66, 0.718], [1.94, 0.608], [2.18, 0.455], [2.32, 0.352]
+  ],
+  // Altura inferior de carrocería (antes del recorte de arcos)
+  ySill: [
+    [-2.14, 0.300], [-1.85, 0.165], [-1.62, 0.125], [-0.80, 0.112],
+    [0.00, 0.104], [0.85, 0.102], [1.65, 0.108], [2.12, 0.122], [2.32, 0.145]
+  ],
+  // Perfil central de capó (nose -> parabrisas)
+  yHoodCenter: [
+    [0.92, 0.735], [1.18, 0.704], [1.45, 0.658], [1.74, 0.598],
+    [2.02, 0.502], [2.22, 0.405], [2.33, 0.335]
+  ],
+  // Línea de unión exacta entre capó/deck y aleta interior
+  xHoodEdge: [
+    [0.92, 0.610], [1.22, 0.560], [1.54, 0.500], [1.84, 0.430],
+    [2.12, 0.365], [2.30, 0.240]
+  ],
+  // Cúpula central del habitáculo y cubierta motor
+  yRoofCenter: [
+    [-2.14, 0.865], [-1.96, 0.822], [-1.52, 0.875], [-1.05, 0.962],
+    [-0.55, 1.062], [-0.12, 1.118], [0.16, 1.125], [0.46, 1.058],
+    [0.74, 0.892], [0.92, 0.735]
+  ],
+  // Ancho base de la cúpula acristalada
+  xCabinBase: [
+    [-2.04, 0.440], [-1.62, 0.485], [-1.15, 0.545], [-0.62, 0.620],
+    [-0.08, 0.680], [0.42, 0.668], [0.76, 0.635], [0.92, 0.610]
+  ],
+  // Ancho superior del arco de techo
+  xRoofTop: [
+    [-1.92, 0.280], [-1.42, 0.335], [-0.88, 0.390], [-0.30, 0.455],
+    [0.18, 0.478], [0.56, 0.465], [0.88, 0.495]
+  ]
+};
+
+const env = {
+  xShoulder: z => evalSpline1D(ENV_PTS.xShoulder, z),
+  xWaist: z => evalSpline1D(ENV_PTS.xWaist, z),
+  xSill: z => evalSpline1D(ENV_PTS.xSill, z),
+  yBelt: z => evalSpline1D(ENV_PTS.yBelt, z),
+  ySill: z => evalSpline1D(ENV_PTS.ySill, z),
+  yHoodCenter: z => evalSpline1D(ENV_PTS.yHoodCenter, z),
+  xHoodEdge: z => evalSpline1D(ENV_PTS.xHoodEdge, z),
+  yRoofCenter: z => evalSpline1D(ENV_PTS.yRoofCenter, z),
+  xCabinBase: z => evalSpline1D(ENV_PTS.xCabinBase, z),
+  xRoofTop: z => evalSpline1D(ENV_PTS.xRoofTop, z),
+};
+
+/**
+ * ============================================================================
+ * 2. GENERADOR PROCEDURAL DE TEXTURAS PBR DE ALTA RESOLUCIÓN
+ * ============================================================================
+ * Cero URLs externas, cero tonos plásticos: mapas normales, rugosidad, albedo,
+ * anisótropía y alpha maps con repetición sin costuras.
+ */
+function createTextures(maxAniso) {
+  const prepTex = (canvas, repeatX = 1, repeatY = 1, isColor = true) => {
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(repeatX, repeatY);
+    tex.anisotropy = Math.min(16, maxAniso);
+    tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  };
+
+  // --- A) Fibra de carbono Twill 2x2 real (albedo + normal + roughness) ---
+  const cfSize = 512;
+  const cfAlb = document.createElement('canvas'); cfAlb.width = cfAlb.height = cfSize;
+  const cfNrm = document.createElement('canvas'); cfNrm.width = cfNrm.height = cfSize;
+  const cfRgh = document.createElement('canvas'); cfRgh.width = cfRgh.height = cfSize;
+  const ctxA = cfAlb.getContext('2d');
+  const ctxN = cfNrm.getContext('2d');
+  const ctxR = cfRgh.getContext('2d');
+  const imgA = ctxA.createImageData(cfSize, cfSize);
+  const imgN = ctxN.createImageData(cfSize, cfSize);
+  const imgR = ctxR.createImageData(cfSize, cfSize);
+  const cell = 16; // 32 hilos por baldosa -> nitidez perfecta incluso de cerca
+  for (let y = 0; y < cfSize; y++) {
+    for (let x = 0; x < cfSize; x++) {
+      const gx = Math.floor(x / cell);
+      const gy = Math.floor(y / cell);
+      const lx = (x % cell) / cell;
+      const ly = (y % cell) / cell;
+      const phase = (gx + gy) & 3;
+      const isWarp = phase < 2;
+      // Perfil abombado del haz de fibra + microestrias internas
+      let shade, nx, ny, rough;
+      if (isWarp) {
+        const dome = Math.sin(lx * Math.PI);
+        const strand = 0.88 + 0.12 * Math.sin(lx * Math.PI * 12);
+        const edge = 0.82 + 0.18 * Math.sin(ly * Math.PI);
+        shade = 24 + dome * strand * edge * 50;
+        nx = Math.cos(lx * Math.PI) * 0.42;
+        ny = Math.cos(ly * Math.PI) * 0.12;
+        rough = 72 + (1 - dome) * 48;
+      } else {
+        const dome = Math.sin(ly * Math.PI);
+        const strand = 0.88 + 0.12 * Math.sin(ly * Math.PI * 12);
+        const edge = 0.82 + 0.18 * Math.sin(lx * Math.PI);
+        shade = 10 + dome * strand * edge * 30;
+        nx = Math.cos(lx * Math.PI) * 0.12;
+        ny = Math.cos(ly * Math.PI) * 0.42;
+        rough = 102 + (1 - dome) * 52;
+      }
+      const idx = (y * cfSize + x) * 4;
+      imgA.data[idx] = shade * 0.96;
+      imgA.data[idx + 1] = shade * 0.99;
+      imgA.data[idx + 2] = shade * 1.04;
+      imgA.data[idx + 3] = 255;
+
+      imgN.data[idx] = Math.round((nx * 0.5 + 0.5) * 255);
+      imgN.data[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      imgN.data[idx + 2] = 238;
+      imgN.data[idx + 3] = 255;
+
+      imgR.data[idx] = imgR.data[idx + 1] = imgR.data[idx + 2] = rough;
+      imgR.data[idx + 3] = 255;
+    }
+  }
+  ctxA.putImageData(imgA, 0, 0);
+  ctxN.putImageData(imgN, 0, 0);
+  ctxR.putImageData(imgR, 0, 0);
+
+  // --- B) Pintura metálica con escamas (micro-normal + sparkle) ---
+  const flSize = 512;
+  const flNrm = document.createElement('canvas'); flNrm.width = flNrm.height = flSize;
+  const flCol = document.createElement('canvas'); flCol.width = flCol.height = flSize;
+  const fnCtx = flNrm.getContext('2d');
+  const fcCtx = flCol.getContext('2d');
+  const fnImg = fnCtx.createImageData(flSize, flSize);
+  const fcImg = fcCtx.createImageData(flSize, flSize);
+  // Generador pseudoaleatorio determinista para consistencia visual
+  let seed = 1337;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+  for (let i = 0; i < flSize * flSize; i++) {
+    const k = i * 4;
+    const isFlake = rnd() > 0.35;
+    const ang = rnd() * Math.PI * 2;
+    const tilt = isFlake ? (rnd() * 0.42) : 0.04;
+    fnImg.data[k] = Math.round((Math.cos(ang) * tilt * 0.5 + 0.5) * 255);
+    fnImg.data[k + 1] = Math.round((Math.sin(ang) * tilt * 0.5 + 0.5) * 255);
+    fnImg.data[k + 2] = 240;
+    fnImg.data[k + 3] = 255;
+
+    // Mapa neutro de destello metálico (el pigmento puro Rosso lo aporta material.color)
+    const spark = isFlake ? (0.86 + rnd() * 0.14) : 0.82;
+    const vBase = Math.round(spark * 255);
+    fcImg.data[k] = Math.min(255, vBase + 6);
+    fcImg.data[k + 1] = Math.round(vBase * 0.96);
+    fcImg.data[k + 2] = Math.round(vBase * 0.95);
+    fcImg.data[k + 3] = 255;
+  }
+  fnCtx.putImageData(fnImg, 0, 0);
+  fcCtx.putImageData(fcImg, 0, 0);
+
+  // --- C) Micro-ondulación real de laca barniz (Orange Peel sutil) ---
+  const opSize = 256;
+  const opC = document.createElement('canvas'); opC.width = opC.height = opSize;
+  const opCtx = opC.getContext('2d');
+  const opImg = opCtx.createImageData(opSize, opSize);
+  for (let y = 0; y < opSize; y++) {
+    for (let x = 0; x < opSize; x++) {
+      const u = (x / opSize) * Math.PI * 2;
+      const v = (y / opSize) * Math.PI * 2;
+      const dx = (Math.cos(u * 6 + Math.sin(v * 5)) * 0.5 + Math.cos(u * 11 - v * 9) * 0.25);
+      const dy = (Math.cos(v * 6 + Math.sin(u * 4)) * 0.5 + Math.sin(v * 10 + u * 8) * 0.25);
+      const k = (y * opSize + x) * 4;
+      opImg.data[k] = Math.round((dx * 0.16 + 0.5) * 255);
+      opImg.data[k + 1] = Math.round((dy * 0.16 + 0.5) * 255);
+      opImg.data[k + 2] = 252;
+      opImg.data[k + 3] = 255;
+    }
+  }
+  opCtx.putImageData(opImg, 0, 0);
+
+  // --- D) Titanio / aluminio cepillado radial (para llantas y metal CNC) ---
+  const brC = document.createElement('canvas'); brC.width = brC.height = 512;
+  const brCtx = brC.getContext('2d');
+  brCtx.fillStyle = '#8080ff';
+  brCtx.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 650; i++) {
+    const y = rnd() * 512;
+    const g = 112 + Math.floor(rnd() * 34);
+    brCtx.fillStyle = `rgb(${g},128,255)`;
+    brCtx.fillRect(0, y, 512, 1 + rnd() * 1.4);
+  }
+
+  // --- E) Gradiente de titanio Inconel quemado por calor (escapes) ---
+  const exC = document.createElement('canvas'); exC.width = 512; exC.height = 128;
+  const exCtx = exC.getContext('2d');
+  const grad = exCtx.createLinearGradient(0, 0, 512, 0);
+  grad.addColorStop(0.00, '#5a544b'); // Interior oscuro/caliente
+  grad.addColorStop(0.28, '#a69882'); // Titanio crudo
+  grad.addColorStop(0.55, '#d2a45c'); // Dorado paja térmico
+  grad.addColorStop(0.76, '#874f9e'); // Violeta iridiscente
+  grad.addColorStop(0.92, '#2d5fb8'); // Azul cobalto térmico
+  grad.addColorStop(1.00, '#5a8fd9'); // Labio de salida biselado
+  exCtx.fillStyle = grad;
+  exCtx.fillRect(0, 0, 512, 128);
+  for (let i = 0; i < 320; i++) {
+    exCtx.fillStyle = rnd() > 0.5 ? 'rgba(255,255,255,0.035)' : 'rgba(0,0,0,0.04)';
+    exCtx.fillRect(0, rnd() * 128, 512, 1);
+  }
+
+  // --- F) Banda de rodadura de neumático semi-slick de competición ---
+  const trC = document.createElement('canvas'); trC.width = 512; trC.height = 1024;
+  const trCtx = trC.getContext('2d');
+  trCtx.fillStyle = '#18191c';
+  trCtx.fillRect(0, 0, 512, 1024);
+  const trB = document.createElement('canvas'); trB.width = 512; trB.height = 1024;
+  const trBCtx = trB.getContext('2d');
+  trBCtx.fillStyle = '#d8d8d8';
+  trBCtx.fillRect(0, 0, 512, 1024);
+  // Canales longitudinales principales
+  const grooves = [138, 222, 308, 386];
+  grooves.forEach((gx, idx) => {
+    const w = idx === 1 || idx === 2 ? 18 : 13;
+    trCtx.fillStyle = '#070809'; trCtx.fillRect(gx - w / 2, 0, w, 1024);
+    trBCtx.fillStyle = '#141414'; trBCtx.fillRect(gx - w / 2, 0, w, 1024);
+  });
+  // Sipes diagonales asimétricos de hombro (tipo Pilot Sport Cup 2R)
+  trCtx.strokeStyle = '#090a0c'; trBCtx.strokeStyle = '#202020';
+  for (let y = -64; y < 1088; y += 34) {
+    trCtx.lineWidth = 7; trBCtx.lineWidth = 7;
+    trCtx.beginPath(); trCtx.moveTo(16, y); trCtx.lineTo(132, y + 26); trCtx.stroke();
+    trBCtx.beginPath(); trBCtx.moveTo(16, y); trBCtx.lineTo(132, y + 26); trBCtx.stroke();
+    trCtx.lineWidth = 6; trBCtx.lineWidth = 6;
+    trCtx.beginPath(); trCtx.moveTo(392, y + 14); trCtx.lineTo(498, y - 10); trCtx.stroke();
+    trBCtx.beginPath(); trBCtx.moveTo(392, y + 14); trBCtx.lineTo(498, y - 10); trBCtx.stroke();
+    trCtx.lineWidth = 4; trBCtx.lineWidth = 4;
+    trCtx.beginPath(); trCtx.moveTo(232, y + 8); trCtx.lineTo(300, y - 6); trCtx.stroke();
+    trBCtx.beginPath(); trBCtx.moveTo(232, y + 8); trBCtx.lineTo(300, y - 6); trBCtx.stroke();
+  }
+  // Granulado mate del caucho
+  for (let i = 0; i < 6000; i++) {
+    const px = rnd() * 512, py = rnd() * 1024;
+    trCtx.fillStyle = rnd() > 0.5 ? 'rgba(255,255,255,0.025)' : 'rgba(0,0,0,0.06)';
+    trCtx.fillRect(px, py, 2, 2);
+  }
+
+  // --- G) Disco de freno carbonocerámico perforado y ranurado ---
+  const rotC = document.createElement('canvas'); rotC.width = rotC.height = 512;
+  const rotB = document.createElement('canvas'); rotB.width = rotB.height = 512;
+  const rCtx = rotC.getContext('2d');
+  const rbCtx = rotB.getContext('2d');
+  rCtx.fillStyle = '#323134'; rCtx.fillRect(0, 0, 512, 512);
+  rbCtx.fillStyle = '#999999'; rbCtx.fillRect(0, 0, 512, 512);
+  // Estriado concéntrico radial de carburo de silicio
+  for (let rad = 118; rad < 252; rad += 1.4) {
+    const v = 42 + Math.floor(Math.sin(rad * 1.9) * 14 + rnd() * 10);
+    rCtx.strokeStyle = `rgb(${v + 4},${v + 1},${v + 3})`;
+    rCtx.lineWidth = 1.3;
+    rCtx.beginPath(); rCtx.arc(256, 256, rad, 0, Math.PI * 2); rCtx.stroke();
+    rbCtx.strokeStyle = `rgb(${135 + Math.floor(rnd() * 35)},${135},${135})`;
+    rbCtx.beginPath(); rbCtx.arc(256, 256, rad, 0, Math.PI * 2); rbCtx.stroke();
+  }
+  // Micro-patrón veteado típico de disco cerámico
+  for (let i = 0; i < 4200; i++) {
+    const ang = rnd() * Math.PI * 2;
+    const rad = 122 + rnd() * 124;
+    const x = 256 + Math.cos(ang) * rad;
+    const y = 256 + Math.sin(ang) * rad;
+    rCtx.fillStyle = rnd() > 0.5 ? 'rgba(90,82,78,0.22)' : 'rgba(18,17,20,0.28)';
+    rCtx.fillRect(x, y, 3, 2);
+  }
+  // Perforaciones helicoidales cruzadas (cooling holes)
+  const holeSets = 20;
+  for (let s = 0; s < holeSets; s++) {
+    const baseA = (s / holeSets) * Math.PI * 2;
+    for (let h = 0; h < 5; h++) {
+      const r = 136 + h * 23;
+      const a = baseA + h * 0.072;
+      const hx = 256 + Math.cos(a) * r;
+      const hy = 256 + Math.sin(a) * r;
+      rCtx.fillStyle = '#08080a';
+      rCtx.beginPath(); rCtx.arc(hx, hy, 4.1, 0, Math.PI * 2); rCtx.fill();
+      rbCtx.fillStyle = '#050505';
+      rbCtx.beginPath(); rbCtx.arc(hx, hy, 4.6, 0, Math.PI * 2); rbCtx.fill();
+    }
+  }
+  // Ranuras curvas de limpieza
+  for (let s = 0; s < 10; s++) {
+    const a = (s / 10) * Math.PI * 2 + 0.16;
+    rCtx.strokeStyle = '#121215'; rCtx.lineWidth = 3.5;
+    rCtx.beginPath();
+    rCtx.moveTo(256 + Math.cos(a) * 130, 256 + Math.sin(a) * 130);
+    rCtx.lineTo(256 + Math.cos(a + 0.28) * 244, 256 + Math.sin(a + 0.28) * 244);
+    rCtx.stroke();
+    rbCtx.strokeStyle = '#181818'; rbCtx.lineWidth = 4;
+    rbCtx.beginPath();
+    rbCtx.moveTo(256 + Math.cos(a) * 130, 256 + Math.sin(a) * 130);
+    rbCtx.lineTo(256 + Math.cos(a + 0.28) * 244, 256 + Math.sin(a + 0.28) * 244);
+    rbCtx.stroke();
+  }
+
+  // --- H) Rejilla hexagonal deportiva (para tomas de aire y zaga) ---
+  const hexC = document.createElement('canvas'); hexC.width = 256; hexC.height = 256;
+  const hCtx = hexC.getContext('2d');
+  hCtx.fillStyle = '#050607'; hCtx.fillRect(0, 0, 256, 256);
+  const hexAlp = document.createElement('canvas'); hexAlp.width = 256; hexAlp.height = 256;
+  const haCtx = hexAlp.getContext('2d');
+  haCtx.fillStyle = '#000000'; haCtx.fillRect(0, 0, 256, 256);
+  const drawHexGrid = (ctx, stroke, lw) => {
+    const r = 16;
+    const h = r * Math.sqrt(3);
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = lw;
+    for (let row = -1; row < 12; row++) {
+      for (let col = -1; col < 12; col++) {
+        const cx = col * r * 1.5;
+        const cy = row * h + ((col & 1) ? h / 2 : 0);
+        ctx.beginPath();
+        for (let k = 0; k < 6; k++) {
+          const ang = (k / 6) * Math.PI * 2;
+          const px = cx + Math.cos(ang) * r;
+          const py = cy + Math.sin(ang) * r;
+          if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.stroke();
+      }
+    }
+  };
+  drawHexGrid(hCtx, '#111419', 5.0);
+  drawHexGrid(haCtx, '#ffffff', 5.0);
+
+  // --- I) Núcleo de radiador con aletas finas oscurecido (profundidad real) ---
+  const radC = document.createElement('canvas'); radC.width = 256; radC.height = 256;
+  const radCtx = radC.getContext('2d');
+  radCtx.fillStyle = '#07080a'; radCtx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 6) {
+    radCtx.fillStyle = '#191d22'; radCtx.fillRect(0, y, 256, 2);
+  }
+  for (let x = 0; x < 256; x += 22) {
+    radCtx.fillStyle = '#252a32'; radCtx.fillRect(x, 0, 4, 256);
+  }
+
+  // --- J) Alcántara microfibra interior ---
+  const alcC = document.createElement('canvas'); alcC.width = alcC.height = 256;
+  const alcB = document.createElement('canvas'); alcB.width = alcB.height = 256;
+  const alCtx = alcC.getContext('2d');
+  const abCtx = alcB.getContext('2d');
+  alCtx.fillStyle = '#1a1b1f'; alCtx.fillRect(0, 0, 256, 256);
+  abCtx.fillStyle = '#808080'; abCtx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 14000; i++) {
+    const px = rnd() * 256, py = rnd() * 256;
+    const d = Math.floor(rnd() * 18);
+    alCtx.fillStyle = `rgb(${20 + d},${21 + d},${25 + d})`;
+    alCtx.fillRect(px, py, 2, 2);
+    const b = 96 + Math.floor(rnd() * 64);
+    abCtx.fillStyle = `rgb(${b},${b},${b})`;
+    abCtx.fillRect(px, py, 2, 2);
+  }
+
+  // --- K) Clúster digital interior (calibrado para no saturar ni generar glare) ---
+  const cluC = document.createElement('canvas'); cluC.width = 512; cluC.height = 192;
+  const clCtx = cluC.getContext('2d');
+  clCtx.fillStyle = '#030508'; clCtx.fillRect(0, 0, 512, 192);
+  // Arco del cuentarrevoluciones central
+  clCtx.lineWidth = 8;
+  clCtx.strokeStyle = '#131a26';
+  clCtx.beginPath(); clCtx.arc(256, 130, 88, Math.PI * 1.1, Math.PI * 1.9); clCtx.stroke();
+  clCtx.strokeStyle = '#8e1f19';
+  clCtx.beginPath(); clCtx.arc(256, 130, 88, Math.PI * 1.65, Math.PI * 1.9); clCtx.stroke();
+  clCtx.strokeStyle = '#2a6d8f';
+  clCtx.beginPath(); clCtx.arc(256, 130, 74, Math.PI * 1.1, Math.PI * 1.55); clCtx.stroke();
+  clCtx.fillStyle = '#9db1c7';
+  clCtx.font = 'bold 40px system-ui, sans-serif';
+  clCtx.textAlign = 'center';
+  clCtx.fillText('N', 256, 138);
+  clCtx.fillStyle = '#3f5168';
+  clCtx.font = '600 18px system-ui, sans-serif';
+  clCtx.fillText('000', 256, 168);
+
+  // --- L) Sombra de contacto AO multi-lóbulo invisible (sin suelo visible) ---
+  const shC = document.createElement('canvas'); shC.width = 512; shC.height = 1024;
+  const shCtx = shC.getContext('2d');
+  shCtx.clearRect(0, 0, 512, 1024);
+  const drawBlob = (cx, cy, rx, ry, alpha) => {
+    shCtx.save();
+    shCtx.translate(cx, cy);
+    shCtx.scale(rx, ry);
+    const g = shCtx.createRadialGradient(0, 0, 0.05, 0, 0, 1);
+    g.addColorStop(0.0, `rgba(0,0,0,${alpha})`);
+    g.addColorStop(0.45, `rgba(0,0,0,${alpha * 0.65})`);
+    g.addColorStop(0.78, `rgba(0,0,0,${alpha * 0.16})`);
+    g.addColorStop(1.0, 'rgba(0,0,0,0)');
+    shCtx.fillStyle = g;
+    shCtx.beginPath(); shCtx.arc(0, 0, 1, 0, Math.PI * 2); shCtx.fill();
+    shCtx.restore();
+  };
+  // Sombra principal del chasis bajo el fondo plano
+  drawBlob(256, 512, 155, 390, 0.88);
+  drawBlob(256, 512, 210, 445, 0.58);
+  // Contactos ultra-oscuros bajo los 4 neumáticos (eje +Z hacia arriba/abajo del UV)
+  // Mapeo plano width=3.4 (X), depth=6.2 (Z)
+  const mapX = x => 256 + (x / 3.4) * 512;
+  const mapZ = z => 512 + (z / 6.2) * 1024;
+  drawBlob(mapX(DIM.X_WHEEL_F), mapZ(DIM.Z_FRONT_AXLE), 44, 62, 0.96);
+  drawBlob(mapX(-DIM.X_WHEEL_F), mapZ(DIM.Z_FRONT_AXLE), 44, 62, 0.96);
+  drawBlob(mapX(DIM.X_WHEEL_R), mapZ(DIM.Z_REAR_AXLE), 52, 68, 0.96);
+  drawBlob(mapX(-DIM.X_WHEEL_R), mapZ(DIM.Z_REAR_AXLE), 52, 68, 0.96);
+  // --- M) Frit cerámico negro perimetral en los 4 bordes del parabrisas ---
+  const frC = document.createElement('canvas'); frC.width = 256; frC.height = 256;
+  const frCtx = frC.getContext('2d');
+  frCtx.fillStyle = '#dde5ee'; frCtx.fillRect(0, 0, 256, 256);
+  const drawEdgeFrit = (x0, y0, x1, y1) => {
+    const g = frCtx.createLinearGradient(x0, y0, x1, y1);
+    g.addColorStop(0.0, 'rgba(3,4,6,0.96)');
+    g.addColorStop(0.042, 'rgba(3,4,6,0.48)');
+    g.addColorStop(0.088, 'rgba(3,4,6,0)');
+    frCtx.fillStyle = g;
+    frCtx.fillRect(0, 0, 256, 256);
+  };
+  drawEdgeFrit(0, 0, 0, 256);
+  drawEdgeFrit(0, 256, 0, 0);
+  drawEdgeFrit(0, 0, 256, 0);
+  drawEdgeFrit(256, 0, 0, 0);
+
+  return {
+    cfAlbedo: prepTex(cfAlb, 8, 8, true),
+    cfNormal: prepTex(cfNrm, 8, 8, false),
+    cfRough: prepTex(cfRgh, 8, 8, false),
+    flakeNormal: prepTex(flNrm, 26, 26, false),
+    flakeColor: prepTex(flCol, 24, 24, true),
+    orangePeel: prepTex(opC, 12, 12, false),
+    brushedNormal: prepTex(brC, 4, 4, false),
+    exhaustHeat: prepTex(exC, 1, 1, true),
+    tireAlbedo: prepTex(trC, 1, 1, true),
+    tireBump: prepTex(trB, 1, 1, false),
+    rotorAlbedo: prepTex(rotC, 1, 1, true),
+    rotorBump: prepTex(rotB, 1, 1, false),
+    hexAlbedo: prepTex(hexC, 5, 2, true),
+    hexAlpha: prepTex(hexAlp, 5, 2, false),
+    radiator: prepTex(radC, 2, 1, true),
+    alcantaraAlbedo: prepTex(alcC, 4, 4, true),
+    alcantaraBump: prepTex(alcB, 4, 4, false),
+    cluster: prepTex(cluC, 1, 1, true),
+    groundAO: prepTex(shC, 1, 1, true),
+    glassFrit: prepTex(frC, 1, 1, true),
+  };
+}
+
+/**
+ * ============================================================================
+ * 3. ENTORNO HDR PROCEDURAL DE ESTUDIO AUTOMOTRIZ (EL SECRETO DEL REALISMO)
+ * ============================================================================
+ * En lugar de un cielo plano, generamos un mapa equirectangular HDR HalfFloat
+ * (1024×512) con tiras de softbox largas, bordes suaves analíticos, contraste
+ * de "negative fill" negro puro y reflejos inferiores cálidos/fríos sutiles.
+ * Eso produce "cintas de mercurio líquido" continuas sobre cada aleta y curva.
+ */
+function createStudioEnvironment(renderer) {
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  pmrem.compileEquirectangularShader();
+
+  try {
+    const W = 1024, H = 512;
+    const data = new Uint16Array(W * H * 4);
+    const toH = THREE.DataUtils.toHalfFloat;
+    // Softboxes fotográficos tipo cuchilla HDR: líneas más finas y controladas para
+    // dibujar reflejos de mercurio líquido sin saturar puertas ni carbono en gris/rosa.
+    const boxes = [
+      // Tira cenital longitudinal afilada (modela la doble burbuja del techo y capó)
+      { az: 0.0, el: 1.24, waz: 3.14, wel: 0.068, soft: 0.036, r: 2.55, g: 2.52, b: 2.48 },
+      // Softbox clave delantero derecho limpio
+      { az: 0.78, el: 0.46, waz: 0.72, wel: 0.115, soft: 0.048, r: 2.45, g: 2.42, b: 2.38 },
+      // Cuchilla lateral derecha ultra-fina (línea fotográfica limpia sin manchas en puerta)
+      { az: 1.57, el: 0.21, waz: 1.66, wel: 0.026, soft: 0.016, r: 1.90, g: 1.92, b: 2.02 },
+      // Cuchilla lateral izquierda fría (contraluz nítido sobre cadera y retrovisor)
+      { az: -1.55, el: 0.24, waz: 1.62, wel: 0.030, soft: 0.018, r: 1.65, g: 1.85, b: 2.25 },
+      // Rim posterior izquierdo definido (recorta alerón, contrafuertes y escapes)
+      { az: -2.44, el: 0.48, waz: 0.75, wel: 0.095, soft: 0.045, r: 2.30, g: 2.42, b: 2.75 },
+      // Reflejo rasante trasero bajo (revela el tejido twill del difusor y splitter)
+      { az: 3.10, el: 0.10, waz: 1.15, wel: 0.048, soft: 0.034, r: 1.18, g: 1.24, b: 1.38 },
+      // Tira superior frontal fina (separa el borde del capó y el S-duct del parabrisas)
+      { az: -0.58, el: 0.72, waz: 1.05, wel: 0.042, soft: 0.028, r: 1.82, g: 1.88, b: 2.00 },
+    ];
+
+    // Diferencia angular cíclica [-π, π]
+    const angDiff = (a, b) => {
+      let d = a - b;
+      while (d > Math.PI) d -= Math.PI * 2;
+      while (d < -Math.PI) d += Math.PI * 2;
+      return d;
+    };
+
+    for (let y = 0; y < H; y++) {
+      // el: +π/2 (zenit) a -π/2 (nadir)
+      const v = (y + 0.5) / H;
+      const el = (0.5 - v) * Math.PI;
+      // Gradiente base ultra oscuro (Negative Fill auténtico de estudio fotográfico)
+      let baseR = 0.022, baseG = 0.025, baseB = 0.034;
+      if (el > 0) {
+        // Cúpula negra con mínima luz ambiente cenital para revelar el tono carmesí en sombras
+        const g = Math.pow(Math.sin(el), 1.3) * 0.072;
+        baseR += g * 0.92; baseG += g * 0.94; baseB += g * 1.12;
+      } else {
+        // Rebote sutil de suelo oscuro para modelar faldones, splitter y difusor inferior
+        const f = Math.exp(-Math.abs(el) * 5.0) * 0.15;
+        baseR += f * 0.88; baseG += f * 0.92; baseB += f * 1.05;
+      }
+
+      for (let x = 0; x < W; x++) {
+        const u = (x + 0.5) / W;
+        const az = (u - 0.5) * Math.PI * 2;
+
+        let r = baseR, g = baseG, b = baseB;
+        for (let bi = 0; bi < boxes.length; bi++) {
+          const bx = boxes[bi];
+          const da = Math.abs(angDiff(az, bx.az));
+          const de = Math.abs(el - bx.el);
+          if (da < bx.waz + bx.soft && de < bx.wel + bx.soft) {
+            const fa = 1 - smoothstep(bx.waz - bx.soft * 0.4, bx.waz + bx.soft, da);
+            const fe = 1 - smoothstep(bx.wel - bx.soft * 0.4, bx.wel + bx.soft, de);
+            // Atenuación coseno interna suave como difusor de tela fotográfica
+            const core = (0.72 + 0.28 * Math.cos(clamp(de / Math.max(0.01, bx.wel), 0, 1) * Math.PI * 0.5));
+            const w = fa * fe * core;
+            r += bx.r * w;
+            g += bx.g * w;
+            b += bx.b * w;
+          }
+        }
+
+        const idx = (y * W + x) * 4;
+        data[idx] = toH(Math.min(60000, r));
+        data[idx + 1] = toH(Math.min(60000, g));
+        data[idx + 2] = toH(Math.min(60000, b));
+        data[idx + 3] = toH(1.0);
+      }
+    }
+
+    const eqTex = new THREE.DataTexture(data, W, H, THREE.RGBAFormat, THREE.HalfFloatType);
+    eqTex.mapping = THREE.EquirectangularReflectionMapping;
+    eqTex.colorSpace = THREE.LinearSRGBColorSpace;
+    eqTex.magFilter = THREE.LinearFilter;
+    eqTex.minFilter = THREE.LinearFilter;
+    eqTex.needsUpdate = true;
+
+    const envRT = pmrem.fromEquirectangular(eqTex);
+    eqTex.dispose();
+    pmrem.dispose();
+    return envRT.texture;
+  } catch (err) {
+    // Fallback compatible si el dispositivo móvil no soporta texturas HDR HalfFloat
+    const envScene = new THREE.Scene();
+    envScene.background = new THREE.Color(0x050608);
+    const makeStrip = (w, h, r, g, b, x, y, z, rx, ry, rz) => {
+      const m = new THREE.Mesh(
+        new THREE.PlaneGeometry(w, h),
+        new THREE.MeshBasicMaterial({ color: new THREE.Color(r, g, b), side: THREE.DoubleSide })
+      );
+      m.position.set(x, y, z);
+      m.rotation.set(rx, ry, rz);
+      envScene.add(m);
+    };
+    makeStrip(20, 2.2, 2.4, 2.3, 2.2, 0, 7.5, 0, Math.PI / 2, 0, 0);
+    makeStrip(14, 1.4, 2.0, 2.15, 2.45, 6.5, 2.4, 2, 0, -Math.PI / 2.2, 0);
+    makeStrip(14, 1.4, 1.8, 2.05, 2.55, -6.5, 2.6, -1, 0, Math.PI / 2.2, 0);
+    makeStrip(8, 2.2, 2.7, 2.6, 2.45, 5, 3.2, 6.5, 0.25, -Math.PI * 0.78, 0);
+    const rt = pmrem.fromScene(envScene, 0.01);
+    pmrem.dispose();
+    return rt.texture;
+  }
+}
+
+/**
+ * ============================================================================
+ * 4. BIBLIOTECA DE MATERIALES HIPERREALISTAS
+ * ============================================================================
+ */
+function createMaterials(T) {
+  // Pintura tricapa Rosso Magma / Competizione: pigmento rubí profundo y barniz cristalino
+  const paint = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(0x6c030a),
+    map: T.flakeColor,
+    metalness: 0.28,
+    roughness: 0.20,
+    normalMap: T.flakeNormal,
+    normalScale: new THREE.Vector2(0.030, 0.030),
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.016,
+    clearcoatNormalMap: T.orangePeel,
+    clearcoatNormalScale: new THREE.Vector2(0.012, 0.012),
+    iridescence: 0.09,
+    iridescenceIOR: 1.44,
+    iridescenceThicknessRange: [150, 340],
+    reflectivity: 1.0,
+    envMapIntensity: 1.06
+  });
+
+  // Fibra de carbono Twill 2x2 lacada brillo (profunda y ahumada, cero aspecto gris plástico)
+  const carbonGloss = new THREE.MeshPhysicalMaterial({
+    color: 0x9fa5af,
+    map: T.cfAlbedo,
+    normalMap: T.cfNormal,
+    normalScale: new THREE.Vector2(0.78, 0.78),
+    roughnessMap: T.cfRough,
+    roughness: 0.46,
+    metalness: 0.22,
+    clearcoat: 0.88,
+    clearcoatRoughness: 0.078,
+    clearcoatNormalMap: T.orangePeel,
+    clearcoatNormalScale: new THREE.Vector2(0.016, 0.016),
+    envMapIntensity: 0.78
+  });
+
+  // Fibra de carbono satinada/mate (tomas interiores, carenado superior y conductos)
+  const carbonMatte = new THREE.MeshPhysicalMaterial({
+    color: 0x747882,
+    map: T.cfAlbedo,
+    normalMap: T.cfNormal,
+    normalScale: new THREE.Vector2(0.80, 0.80),
+    roughnessMap: T.cfRough,
+    roughness: 0.78,
+    metalness: 0.14,
+    clearcoat: 0.06,
+    clearcoatRoughness: 0.48,
+    envMapIntensity: 0.44
+  });
+
+  // Negro satinado automotriz (molduras de juntas, bajos internos, sellados)
+  const chassisBlack = new THREE.MeshStandardMaterial({
+    color: 0x07080a,
+    roughness: 0.78,
+    metalness: 0.18,
+    envMapIntensity: 0.36
+  });
+
+  // Titanio forjado Champagne-Bronce satinado (llantas cóncavas Y-spoke)
+  const wheelBronze = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(0x8e795e),
+    metalness: 0.92,
+    roughness: 0.24,
+    normalMap: T.brushedNormal,
+    normalScale: new THREE.Vector2(0.08, 0.08),
+    anisotropy: 0.44,
+    clearcoat: 0.30,
+    clearcoatRoughness: 0.16,
+    envMapIntensity: 1.06
+  });
+
+  // Aluminio/titanio CNC mecanizado de alta precisión (tornillos, aro llanta, barras V12)
+  const machinedMetal = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(0xcbd1da),
+    metalness: 0.96,
+    roughness: 0.16,
+    normalMap: T.brushedNormal,
+    normalScale: new THREE.Vector2(0.06, 0.06),
+    clearcoat: 0.22,
+    clearcoatRoughness: 0.12,
+    envMapIntensity: 1.12
+  });
+
+  // Titanio oscuro anodizado (pilones swan-neck y varillas estructurales sin glare)
+  const titaniumDark = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(0x3a3f47),
+    metalness: 0.92,
+    roughness: 0.28,
+    normalMap: T.brushedNormal,
+    normalScale: new THREE.Vector2(0.07, 0.07),
+    envMapIntensity: 0.96
+  });
+
+  // Titanio Inconel quemado térmico para colas de escape
+  const exhaustTitanium = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    map: T.exhaustHeat,
+    metalness: 0.94,
+    roughness: 0.22,
+    iridescence: 0.32,
+    iridescenceIOR: 1.58,
+    iridescenceThicknessRange: [220, 540],
+    envMapIntensity: 1.15,
+    side: THREE.DoubleSide
+  });
+
+  // Hollín negro interior escapes
+  const sootBlack = new THREE.MeshStandardMaterial({
+    color: 0x040405,
+    roughness: 0.98,
+    metalness: 0.04
+  });
+
+  // Pinza de freno monobloque Giallo Bronzo metalizado (profundo, realista)
+  const caliperGold = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(0xa86f10),
+    metalness: 0.72,
+    roughness: 0.25,
+    clearcoat: 0.85,
+    clearcoatRoughness: 0.055,
+    envMapIntensity: 0.92
+  });
+
+  // Anodizado carmesí (anillos de seguridad tuercas center-lock y marca volante)
+  const anodizedRed = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(0x9a101a),
+    metalness: 0.82,
+    roughness: 0.26,
+    clearcoat: 0.35,
+    envMapIntensity: 0.95
+  });
+
+  // Anodizado azul zafiro (center-lock lado opuesto, realismo de competición)
+  const anodizedBlue = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(0x13479a),
+    metalness: 0.82,
+    roughness: 0.26,
+    clearcoat: 0.35,
+    envMapIntensity: 0.95
+  });
+
+  // Caucho real de neumático de competición (negro mate vulcanizado profundo)
+  const tireTread = new THREE.MeshStandardMaterial({
+    color: 0xc0c2c6,
+    map: T.tireAlbedo,
+    bumpMap: T.tireBump,
+    bumpScale: 0.009,
+    roughness: 0.84,
+    metalness: 0.03,
+    envMapIntensity: 0.42
+  });
+  const tireSidewall = new THREE.MeshStandardMaterial({
+    color: 0x0c0d10,
+    bumpMap: T.alcantaraBump,
+    bumpScale: 0.0022,
+    roughness: 0.82,
+    metalness: 0.03,
+    envMapIntensity: 0.42
+  });
+
+  // Disco carbonocerámico
+  const brakeRotor = new THREE.MeshPhysicalMaterial({
+    color: 0xd0ced4,
+    map: T.rotorAlbedo,
+    bumpMap: T.rotorBump,
+    bumpScale: 0.0065,
+    roughness: 0.48,
+    metalness: 0.64,
+    anisotropy: 0.32,
+    envMapIntensity: 0.82
+  });
+
+  // Cristal ahumado de habitáculo (transparente de precisión con reflejo nítido sobre asientos y volante)
+  const cabinGlass = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(0x090e16),
+    map: T.glassFrit,
+    transparent: true,
+    opacity: 0.50,
+    roughness: 0.018,
+    metalness: 0.12,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.014,
+    ior: 1.52,
+    reflectivity: 0.98,
+    depthWrite: false,
+    envMapIntensity: 1.48
+  });
+
+  // Lente cristalina exterior de faros (transparente de precisión, cero neblina blanca)
+  const headlightLens = new THREE.MeshPhysicalMaterial({
+    color: 0x0f141c,
+    transparent: true,
+    opacity: 0.075,
+    roughness: 0.012,
+    metalness: 0.06,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.010,
+    ior: 1.50,
+    reflectivity: 0.96,
+    depthWrite: false,
+    envMapIntensity: 1.06
+  });
+
+  // Vidrio motor ahumado más claro para admirar el V12 interno
+  const engineGlass = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(0x0d1218),
+    transparent: true,
+    opacity: 0.34,
+    roughness: 0.028,
+    metalness: 0.10,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.022,
+    ior: 1.52,
+    depthWrite: false,
+    envMapIntensity: 1.24
+  });
+
+  // Espejo retrovisor cromado real
+  const mirrorChrome = new THREE.MeshStandardMaterial({
+    color: 0xd0d6de,
+    metalness: 1.0,
+    roughness: 0.015,
+    envMapIntensity: 1.25
+  });
+
+  // Rejilla hexagonal calada real oscura
+  const hexGrille = new THREE.MeshStandardMaterial({
+    color: 0xc2c6cc,
+    map: T.hexAlbedo,
+    alphaMap: T.hexAlpha,
+    transparent: true,
+    alphaTest: 0.35,
+    metalness: 0.42,
+    roughness: 0.56,
+    side: THREE.DoubleSide,
+    envMapIntensity: 0.48
+  });
+
+  // Radiador interno oscuro tras rejillas
+  const radiatorMat = new THREE.MeshStandardMaterial({
+    color: 0x9aa0a8,
+    map: T.radiator,
+    metalness: 0.58,
+    roughness: 0.65,
+    envMapIntensity: 0.42
+  });
+
+  // Interior Alcántara oscuro
+  const alcantara = new THREE.MeshPhysicalMaterial({
+    color: 0xd8dbe0,
+    map: T.alcantaraAlbedo,
+    bumpMap: T.alcantaraBump,
+    bumpScale: 0.0028,
+    roughness: 0.95,
+    metalness: 0.02,
+    sheen: 0.38,
+    sheenRoughness: 0.78,
+    sheenColor: new THREE.Color(0x2b2f38),
+    envMapIntensity: 0.35
+  });
+
+  // Tapas de válvulas V12 en rojo rugoso vermiculado (Rosso Crinkle)
+  const valveRed = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(0x8a0d15),
+    bumpMap: T.alcantaraBump,
+    bumpScale: 0.0038,
+    roughness: 0.70,
+    metalness: 0.20,
+    envMapIntensity: 0.72
+  });
+
+  // Lámina térmica dorada estrictamente en cortafuegos trasero del vano V12
+  const goldFoil = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(0xb88c28),
+    bumpMap: T.orangePeel,
+    bumpScale: 0.012,
+    metalness: 0.94,
+    roughness: 0.32,
+    envMapIntensity: 0.88
+  });
+
+  // Emisores HDR calibrados sobre umbral bloom (3.0): solo las ópticas florecen
+  const drlGlow = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(4.5, 5.2, 6.2),
+    toneMapped: false
+  });
+  const projectorGlow = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(5.8, 6.6, 7.8),
+    toneMapped: false
+  });
+  const tailGlow = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(6.8, 0.24, 0.32),
+    toneMapped: false
+  });
+  const tailLens = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(0x460308),
+    transparent: true,
+    opacity: 0.44,
+    roughness: 0.03,
+    clearcoat: 1.0,
+    depthWrite: false,
+    envMapIntensity: 1.15
+  });
+  const rainLightGlow = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(7.4, 0.18, 0.22),
+    toneMapped: false
+  });
+  const clusterMat = new THREE.MeshBasicMaterial({
+    map: T.cluster,
+    color: 0xaabbd0,
+    toneMapped: true
+  });
+
+  return {
+    paint, carbonGloss, carbonMatte, chassisBlack, wheelBronze, machinedMetal, titaniumDark,
+    exhaustTitanium, sootBlack, caliperGold, anodizedRed, anodizedBlue,
+    tireTread, tireSidewall, brakeRotor, cabinGlass, headlightLens, engineGlass,
+    mirrorChrome, hexGrille, radiatorMat, alcantara, valveRed, goldFoil,
+    drlGlow, projectorGlow, tailGlow, tailLens, rainLightGlow, clusterMat
+  };
+}
+
+/**
+ * ============================================================================
+ * 5. CONSTRUCCIÓN PARAMÉTRICA DEL SUPERDEPORTIVO (CERO GEOMETRÍAS SIMPLES)
+ * ============================================================================
+ */
+
+// Helper de contorno semicircular exacto para pasos de rueda
+function wheelArchProfile(z, zAxle, yAxle, rArch, yBase) {
+  const dz = z - zAxle;
+  if (Math.abs(dz) >= rArch) return yBase;
+  return Math.max(yBase, yAxle + Math.sqrt(Math.max(0, rArch * rArch - dz * dz)));
+}
+
+// Función maestra unificada de flanco lateral C1 (compartida por monocasco y carrocería)
+function evalSideX(z, y) {
+  const yTop = env.yBelt(z);
+  const yBot = env.ySill(z) + 0.016;
+  const v = clamp((yTop - y) / Math.max(0.08, yTop - yBot), 0, 1);
+  const xTop = env.xShoulder(z);
+  const xMid = env.xWaist(z);
+  const xBot = env.xSill(z);
+  const shoulderRoll = smoothstep(0.0, 0.22, v);
+  const topX = lerp(xTop - 0.012, xTop, shoulderRoll);
+  const bezierX = (1 - v) * (1 - v) * topX + 2 * (1 - v) * v * xMid + v * v * xBot;
+  return lerp(topX, bezierX, smoothstep(0.0, 0.14, v));
+}
+
+// --- A) Núcleo monocasco oscuro y pasos de rueda sellados (cero huecos) ---
+function buildChassisCore(M) {
+  const group = new THREE.Group();
+  group.name = 'ChassisCore';
+
+  // Suelo plano inferior continuo con ligera elevación hacia difusor y nariz
+  const floorGeo = buildSurface(32, 14, (u, v) => {
+    const z = lerp(-2.12, 2.26, u);
+    const w = env.xSill(z) - 0.08;
+    const x = lerp(-w, w, v);
+    let y = env.ySill(z) + 0.015;
+    if (z < -1.68) y += smoothstep(-1.68, -2.12, z) * 0.085;
+    return [x, y, z];
+  }, true);
+  const floor = new THREE.Mesh(floorGeo, M.carbonMatte);
+  floor.receiveShadow = true;
+  group.add(floor);
+
+  // Cerramiento estructural inferior del monocasco (estrictamente bajo capó/S-duct, asientos y vano V12)
+  const coreGeo = buildSurface(56, 20, (u, v) => {
+    const z = lerp(-2.04, 1.92, u);
+    const ang = v * Math.PI; // +X a -X
+    const frontPinch = smoothstep(0.88, 1.45, z) * 0.24;
+    const rearPinch = smoothstep(-0.70, -1.25, z) * 0.22;
+    const maxW = Math.max(0.28, env.xWaist(z) * (0.74 - frontPinch - rearPinch));
+    const x = Math.cos(ang) * maxW;
+    const yBase = env.ySill(z) + 0.025;
+    let yTop;
+    if (z > 0.88) {
+      // Garantiza holgura total bajo la depresión más profunda del S-duct (elimina el óvalo negro!)
+      yTop = env.yHoodCenter(z) - 0.115;
+    } else if (z < -0.62) {
+      // Estrictamente bajo el suelo del vano motor V12 (0.34)
+      yTop = 0.305;
+    } else {
+      // Estrictamente bajo el suelo y cojines del habitáculo (0.25)
+      yTop = 0.205;
+    }
+    const y = lerp(yBase, yTop, Math.sin(ang));
+    return [x, y, z];
+  }, true);
+  const coreMesh = new THREE.Mesh(coreGeo, M.chassisBlack);
+  coreMesh.castShadow = true;
+  coreMesh.receiveShadow = true;
+  group.add(coreMesh);
+
+  // Carenados interiores y mamparas oscuras de los 4 pasos de rueda (sellan totalmente el vano)
+  const buildArchLiner = (zAxle, yAxle, rArch, xIn, name) => {
+    const rLiner = rArch + 0.004;
+    // Bóveda superior semicircular (normales hacia el interior del paso de rueda)
+    const archShellGeo = buildSurface(32, 6, (u, v) => {
+      const theta = lerp(Math.PI, 0, u);
+      const z = zAxle + Math.cos(theta) * rLiner;
+      const y = Math.max(env.ySill(z) + 0.014, yAxle + Math.sin(theta) * rLiner);
+      const xOut = evalSideX(z, y) - 0.052;
+      const x = lerp(xIn, xOut, v);
+      return [x, y, z];
+    }, true);
+    addMirroredMesh(group, archShellGeo, M.chassisBlack, name + 'Shell', false, true);
+
+    // Pared vertical trasera del paso de rueda (cierra hasta el faldón inferior)
+    const zBack = zAxle - rLiner;
+    const endBackGeo = buildSurface(6, 6, (u, v) => {
+      const y = lerp(env.ySill(zBack) + 0.014, yAxle, v);
+      const xOut = evalSideX(zBack, y) - 0.052;
+      const x = lerp(xIn, xOut, u);
+      return [x, y, zBack];
+    }, true);
+    addMirroredMesh(group, endBackGeo, M.chassisBlack, name + 'Back', false, true);
+
+    // Pared vertical delantera del paso de rueda (cierra hasta el faldón inferior)
+    const zFront = zAxle + rLiner;
+    const endFrontGeo = buildSurface(6, 6, (u, v) => {
+      const y = lerp(env.ySill(zFront) + 0.014, yAxle, v);
+      const xOut = evalSideX(zFront, y) - 0.052;
+      const x = lerp(xIn, xOut, u);
+      return [x, y, zFront];
+    }, false);
+    addMirroredMesh(group, endFrontGeo, M.chassisBlack, name + 'Front', false, true);
+
+    // Mampara plana interior facing hacia la rueda (impide ver a través del coche)
+    const innerWallGeo = buildSurface(28, 6, (u, v) => {
+      const theta = lerp(Math.PI, 0, u);
+      const z = zAxle + Math.cos(theta) * rLiner;
+      const yTop = Math.max(env.ySill(z) + 0.014, yAxle + Math.sin(theta) * rLiner);
+      const yBot = env.ySill(z) + 0.014;
+      const y = lerp(yTop, yBot, v);
+      return [xIn, y, z];
+    }, false);
+    addMirroredMesh(group, innerWallGeo, M.chassisBlack, name + 'InnerWall', false, true);
+  };
+  buildArchLiner(DIM.Z_FRONT_AXLE, DIM.R_TIRE_F - DIM.AXLE_DROP, DIM.R_ARCH_F, 0.58, 'FrontLiner');
+  buildArchLiner(DIM.Z_REAR_AXLE, DIM.R_TIRE_R - DIM.AXLE_DROP, DIM.R_ARCH_R, 0.58, 'RearLiner');
+
+  return group;
+}
+
+// --- B) Carrocería exterior Class-A (capó S-duct, aletas, flancos, techo, zaga y aero) ---
+function buildBodywork(M) {
+  const group = new THREE.Group();
+  group.name = 'Bodywork';
+
+  /**
+   * 0. CAPÓ ESCULPIDO, EXTRACTOR S-DUCT, ALETAS DELANTERAS, PARAGOLPES Y SPLITTER
+   */
+  const evalHoodY = (z, x) => {
+    const hw = Math.max(0.08, env.xHoodEdge(z));
+    const s = clamp(x / hw, -1, 1);
+    const crown = 0.008 * (1 - s * s);
+    return env.yHoodCenter(z) + crown;
+  };
+  const evalHoodRearZ = (s) => 0.92 - s * s * 0.165;
+  const evalDuctHalfW = (z) => {
+    const t = clamp((z - 1.18) / (1.88 - 1.18), 0, 1);
+    return lerp(0.258, 0.214, Math.pow(t, 0.85)) + Math.sin(t * Math.PI) * 0.026;
+  };
+  const evalLensEdgeY = (z, vSide) => (
+    lerp(env.yHoodCenter(z) + 0.022, env.yBelt(z), lerp(0.18, 0.70, vSide)) + 0.001
+  );
+  const evalBumperZ = (x) => {
+    const xMax = Math.max(0.2, env.xShoulder(2.12) - 0.012);
+    const s = clamp(Math.abs(x) / xMax, 0, 1);
+    return lerp(2.326, 2.120, s * s);
+  };
+
+  // Capó trasero (base parabrisas -> labio de salida del S-duct en z=1.18)
+  const hoodRearGeo = buildSurface(18, 28, (u, v) => {
+    const s = lerp(-1, 1, v);
+    const zStart = evalHoodRearZ(s);
+    const z = lerp(zStart, 1.18, u);
+    const x = s * (env.xHoodEdge(z) - 0.003);
+    return [x, evalHoodY(z, x), z];
+  }, false);
+  const hoodRear = new THREE.Mesh(hoodRearGeo, M.paint);
+  hoodRear.castShadow = true;
+  hoodRear.receiveShadow = true;
+  group.add(hoodRear);
+
+  // Capó delantero (puente frontal del S-duct z=1.88 -> punta del morro z=2.326)
+  const hoodFrontGeo = buildSurface(22, 24, (u, v) => {
+    const s = lerp(-1, 1, v);
+    const z = lerp(1.88, 2.326, u);
+    const x = s * (env.xHoodEdge(z) - 0.003);
+    return [x, evalHoodY(z, x), z];
+  }, false);
+  const hoodFront = new THREE.Mesh(hoodFrontGeo, M.paint);
+  hoodFront.castShadow = true;
+  hoodFront.receiveShadow = true;
+  group.add(hoodFront);
+
+  // Mejillas pintadas laterales del capó flanqueando el extractor S-duct (z=1.18 -> 1.88)
+  const hoodCheekGeo = buildSurface(24, 10, (u, v) => {
+    const z = lerp(1.18, 1.88, u);
+    const x = lerp(evalDuctHalfW(z), env.xHoodEdge(z) - 0.003, v);
+    return [x, evalHoodY(z, x), z];
+  }, false);
+  addMirroredMesh(group, hoodCheekGeo, M.paint, 'HoodCheek');
+
+  // Rampa extractora S-duct real en fibra de carbono (hunde en z=1.88 y emerge a ras en z=1.18)
+  const sDuctRampGeo = buildSurface(26, 20, (u, v) => {
+    const z = lerp(1.18, 1.88, u);
+    const hw = evalDuctHalfW(z);
+    const s = lerp(-1, 1, v);
+    const x = s * hw;
+    const drop = Math.pow(u, 1.25) * 0.082;
+    return [x, evalHoodY(z, x) - drop, z, v * 0.65, u * 0.90];
+  }, false);
+  const sDuctRamp = new THREE.Mesh(sDuctRampGeo, M.carbonMatte);
+  sDuctRamp.receiveShadow = true;
+  group.add(sDuctRamp);
+
+  // Paredes laterales interiores del conducto S-duct (sellan rampa contra las mejillas del capó)
+  const sDuctWallGeo = buildSurface(24, 6, (u, v) => {
+    const z = lerp(1.18, 1.88, u);
+    const hw = evalDuctHalfW(z);
+    const yTop = evalHoodY(z, hw);
+    const yBot = yTop - Math.pow(u, 1.25) * 0.082;
+    return [hw, lerp(yBot, yTop, v), z, u * 0.90, v * 0.14];
+  }, false);
+  addMirroredMesh(group, sDuctWallGeo, M.carbonMatte, 'SDuctWall');
+
+  // Boca frontal cerrada del S-duct + marco fino carbono brillo en borde delantero (z=1.88)
+  const sDuctThroatGeo = buildSurface(18, 6, (u, v) => {
+    const hw = evalDuctHalfW(1.88);
+    const x = lerp(-hw, hw, u);
+    const yTop = evalHoodY(1.88, x);
+    const y = lerp(yTop - 0.082, yTop, v);
+    return [x, y, 1.88];
+  }, true);
+  group.add(new THREE.Mesh(sDuctThroatGeo, M.chassisBlack));
+
+  const sDuctLipGeo = buildSurface(18, 4, (u, v) => {
+    const hw = evalDuctHalfW(1.88);
+    const x = lerp(-hw, hw, v);
+    const z = lerp(1.862, 1.894, u);
+    const y = evalHoodY(z, x) + Math.sin(u * Math.PI) * 0.004 - (1 - u) * 0.008;
+    return [x, y, z, v * 0.65, u * 0.08];
+  }, false);
+  group.add(new THREE.Mesh(sDuctLipGeo, M.carbonGloss));
+
+  // Dos lamas aerodinámicas extractoras de carbono + aleta central dentro del S-duct
+  [1.62, 1.76].forEach((zv) => {
+    const hw = evalDuctHalfW(zv) - 0.006;
+    const t = (zv - 1.18) / (1.88 - 1.18);
+    const yBase = evalHoodY(zv, 0) - Math.pow(t, 1.25) * 0.044;
+    const vaneGeo = buildSurface(4, 14, (u, v) => {
+      const x = lerp(-hw, hw, v);
+      const z = zv + lerp(-0.024, 0.024, u);
+      const y = lerp(yBase - 0.016, yBase + 0.012, u) + (1 - Math.pow(x / hw, 2)) * 0.006;
+      return [x, y, z, v * 0.55, u * 0.12];
+    }, false);
+    const vane = new THREE.Mesh(vaneGeo, M.carbonGloss);
+    vane.castShadow = true;
+    group.add(vane);
+  });
+  const ductSplitter = new THREE.Mesh(new THREE.BoxGeometry(0.010, 0.068, 0.62), M.carbonGloss);
+  ductSplitter.position.set(0, env.yHoodCenter(1.56) - 0.022, 1.56);
+  ductSplitter.rotation.x = 0.28;
+  group.add(ductSplitter);
+
+  // Líneas oscuras de unión del capó (shut-lines OEM de 6 mm a cada lado)
+  const hoodShutGeo = buildSurface(32, 2, (u, v) => {
+    const z = lerp(0.76, 2.31, u);
+    const x = env.xHoodEdge(z) + lerp(-0.006, 0.006, v);
+    const y = evalHoodY(z, env.xHoodEdge(z)) - 0.003;
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, hoodShutGeo, M.chassisBlack, 'HoodShutline', false, false);
+
+  // Aletas delanteras continuas divididas exactamente alrededor de la óptica afilada (cero z-fighting!)
+  const evalFenderSectionY = (z, x, t) => {
+    const xHood = env.xHoodEdge(z) + 0.003;
+    const xSh = env.xShoulder(z) - 0.012;
+    const xIn = env.xHoodEdge(z) + 0.062;
+    const xOut = env.xShoulder(z) - 0.132;
+    const yHood = evalHoodY(z, env.xHoodEdge(z)) + 0.004;
+    const yLens0 = evalLensEdgeY(z, 0.0);
+    const yLens1 = evalLensEdgeY(z, 1.0);
+    const yBelt = env.yBelt(z);
+    let y;
+    if (x <= xIn) {
+      y = lerp(yHood, yLens0, clamp((x - xHood) / Math.max(0.01, xIn - xHood), 0, 1));
+    } else if (x <= xOut) {
+      const sL = clamp((x - xIn) / Math.max(0.01, xOut - xIn), 0, 1);
+      y = lerp(yLens0, yLens1, sL) + Math.sin(sL * Math.PI) * 0.014;
+    } else {
+      y = lerp(yLens1, yBelt, clamp((x - xOut) / Math.max(0.01, xSh - xOut), 0, 1));
+    }
+    const archCrown = Math.sin(t * Math.PI) * 0.022 * smoothstep(1.64, 1.32, z) * smoothstep(0.90, 1.12, z);
+    return y + archCrown;
+  };
+
+  // Tramo principal de aleta delantera (z = 0.90 -> 1.64, enlaza con capó, parabrisas y faro)
+  const fenderMainGeo = buildSurface(32, 20, (u, v) => {
+    const z = lerp(0.90, 1.64, u);
+    const xHood = env.xHoodEdge(z) + 0.003;
+    const xSh = env.xShoulder(z) - 0.012;
+    const x = lerp(xHood, xSh, v);
+    return [x, evalFenderSectionY(z, x, v), z];
+  }, false);
+  addMirroredMesh(group, fenderMainGeo, M.paint, 'FrontFenderMain');
+
+  // Franja interior de aleta junto al faro (z = 1.64 -> 2.13)
+  const fenderInGeo = buildSurface(22, 8, (u, v) => {
+    const z = lerp(1.64, 2.13, u);
+    const xHood = env.xHoodEdge(z) + 0.003;
+    const xIn = env.xHoodEdge(z) + 0.062;
+    const x = lerp(xHood, xIn, v);
+    const y = lerp(evalHoodY(z, env.xHoodEdge(z)) + 0.004, evalLensEdgeY(z, 0.0), v);
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, fenderInGeo, M.paint, 'FrontFenderInner');
+
+  // Ceja exterior musculosa de aleta bordeando el faro (z = 1.64 -> 2.13)
+  const fenderOutGeo = buildSurface(22, 10, (u, v) => {
+    const z = lerp(1.64, 2.13, u);
+    const xOut = env.xShoulder(z) - 0.132;
+    const xSh = env.xShoulder(z) - 0.012;
+    const x = lerp(xOut, xSh, v);
+    const y = lerp(evalLensEdgeY(z, 1.0), env.yBelt(z), v);
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, fenderOutGeo, M.paint, 'FrontFenderOuter');
+
+  // Paredes oscuras perimetrales de la cavidad del faro (sellan ópticas sin huecos)
+  const hlWallInGeo = buildSurface(16, 4, (u, v) => {
+    const z = lerp(1.64, 2.13, u);
+    const x = env.xHoodEdge(z) + 0.062;
+    const yTop = evalLensEdgeY(z, 0.0);
+    return [x, lerp(yTop - 0.072, yTop, v), z];
+  }, false);
+  addMirroredMesh(group, hlWallInGeo, M.chassisBlack, 'HeadlightWallIn', false, false);
+
+  const hlWallOutGeo = buildSurface(16, 4, (u, v) => {
+    const z = lerp(1.64, 2.13, u);
+    const x = env.xShoulder(z) - 0.132;
+    const yTop = evalLensEdgeY(z, 1.0);
+    return [x, lerp(yTop - 0.072, yTop, v), z];
+  }, true);
+  addMirroredMesh(group, hlWallOutGeo, M.chassisBlack, 'HeadlightWallOut', false, false);
+
+  const hlRearSealGeo = buildSurface(4, 10, (u, v) => {
+    const x = lerp(env.xHoodEdge(1.64) + 0.062, env.xShoulder(1.64) - 0.132, v);
+    const yTop = evalLensEdgeY(1.64, v) + Math.sin(v * Math.PI) * 0.014;
+    return [x, lerp(yTop - 0.072, yTop, u), 1.64];
+  }, true);
+  addMirroredMesh(group, hlRearSealGeo, M.chassisBlack, 'HeadlightRearSeal', false, false);
+
+  // Remate delantero de aleta uniendo borde frontal del faro (z=2.13) con la ceja curva del paragolpes
+  const fenderTipGeo = buildSurface(6, 16, (u, v) => {
+    const x = lerp(env.xHoodEdge(2.13) + 0.003, env.xShoulder(2.12) - 0.012, v);
+    const zBack = 2.13;
+    const zFront = Math.max(2.132, evalBumperZ(x));
+    const z = lerp(zBack, zFront, u);
+    const yBack = evalFenderSectionY(2.13, x, v);
+    const yFront = lerp(evalHoodY(zFront, env.xHoodEdge(zFront)), env.yBelt(2.12), Math.pow(v, 0.85)) - 0.006;
+    return [x, lerp(yBack, yFront, u), z];
+  }, false);
+  addMirroredMesh(group, fenderTipGeo, M.paint, 'FrontFenderTip');
+
+  // Paragolpes delantero envolvente: ceja superior del morro conectada al capó y esquinas laterales
+  const bumperBrowGeo = buildSurface(6, 36, (u, v) => {
+    const s = lerp(-1, 1, v);
+    const xMax = env.xShoulder(2.12) - 0.012;
+    const x = s * xMax;
+    const zEdge = evalBumperZ(x);
+    const z = lerp(zEdge - 0.036, zEdge + 0.008, u);
+    const yTop = lerp(0.335, env.yBelt(2.12) - 0.012, Math.pow(Math.abs(s), 1.6));
+    const y = yTop - Math.pow(u, 1.35) * 0.034;
+    return [x, y, z];
+  }, false);
+  const bumperBrow = new THREE.Mesh(bumperBrowGeo, M.paint);
+  bumperBrow.castShadow = true;
+  bumperBrow.receiveShadow = true;
+  group.add(bumperBrow);
+
+  // Mejillas inferiores laterales del paragolpes (enmarcan las tomas de aire frontales hacia el splitter)
+  const bumperCheekGeo = buildSurface(14, 14, (u, v) => {
+    const x = lerp(0.45, 0.776, u);
+    const yBot = env.ySill(2.12) + 0.014;
+    const yTop = lerp(0.312, env.yBelt(2.12) - 0.020, Math.pow(u, 0.85));
+    const y = lerp(yBot, yTop, v);
+    const z = evalBumperZ(x) - (1 - v) * 0.022 * (1 - u);
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, bumperCheekGeo, M.paint, 'FrontBumperCheek');
+
+  // Labio inferior pintado cruzando toda la boca frontal sobre el splitter
+  const bumperChinGeo = buildSurface(32, 4, (u, v) => {
+    const s = lerp(-1, 1, u);
+    const x = s * 0.720;
+    const z = evalBumperZ(x) - 0.022 + v * 0.012;
+    const y = lerp(0.142, 0.172, v);
+    return [x, y, z];
+  }, false);
+  const bumperChin = new THREE.Mesh(bumperChinGeo, M.paint);
+  bumperChin.castShadow = true;
+  group.add(bumperChin);
+
+  // Dos colmillos aerodinámicos verticales pintados separando boca central y conductos de frenos
+  const intakeFangGeo = buildSurface(6, 12, (u, v) => {
+    const y = lerp(0.144, 0.304, v);
+    const xBase = lerp(0.388, 0.422, v);
+    const x = xBase + lerp(-0.012, 0.012, u);
+    const z = evalBumperZ(xBase) - 0.008 + Math.sin(v * Math.PI) * 0.014;
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, intakeFangGeo, M.paint, 'FrontIntakeFang');
+
+  // Cavidad interior oscura, radiador y rejilla hexagonal de la admisión delantera
+  const frontCavGeo = buildSurface(24, 6, (u, v) => {
+    const s = lerp(-1, 1, u);
+    const x = s * 0.68;
+    const z = lerp(2.14, 2.00, s * s);
+    const y = lerp(0.142, 0.320, v);
+    return [x, y, z];
+  }, false);
+  group.add(new THREE.Mesh(frontCavGeo, M.chassisBlack));
+
+  const frontRadGeo = buildSurface(24, 6, (u, v) => {
+    const s = lerp(-1, 1, u);
+    const x = s * 0.56;
+    const z = lerp(2.17, 2.06, s * s);
+    const y = lerp(0.160, 0.302, v);
+    return [x, y, z];
+  }, false);
+  group.add(new THREE.Mesh(frontRadGeo, M.radiatorMat));
+
+  const frontHexGeo = buildSurface(24, 6, (u, v) => {
+    const s = lerp(-1, 1, u);
+    const x = s * 0.66;
+    const z = lerp(2.21, 2.08, s * s);
+    const y = lerp(0.155, 0.310, v);
+    return [x, y, z];
+  }, false);
+  group.add(new THREE.Mesh(frontHexGeo, M.hexGrille));
+
+  // Splitter frontal airfoil de fibra de carbono con labio enrollado y UV uniforme
+  const evalSplitterFrontZ = (s) => lerp(2.382, 2.020, Math.pow(Math.abs(s), 1.85));
+  const splitterTopGeo = buildSurface(10, 36, (u, v) => {
+    const s = lerp(-1, 1, v);
+    const x = s * 0.840;
+    const zFront = evalSplitterFrontZ(s);
+    const z = lerp(zFront - 0.30, zFront, u);
+    const y = 0.138 - (1 - Math.abs(s)) * 0.004 + Math.sin(u * Math.PI) * 0.003;
+    return [x, y, z, v * 1.4, u * 0.45];
+  }, false);
+  const splitterTop = new THREE.Mesh(splitterTopGeo, M.carbonGloss);
+  splitterTop.castShadow = true;
+  splitterTop.receiveShadow = true;
+  group.add(splitterTop);
+
+  const splitterBotGeo = buildSurface(10, 36, (u, v) => {
+    const s = lerp(-1, 1, v);
+    const x = s * 0.840;
+    const zFront = evalSplitterFrontZ(s);
+    const z = lerp(zFront - 0.30, zFront, u);
+    return [x, 0.114, z, v * 1.4, u * 0.45];
+  }, true);
+  group.add(new THREE.Mesh(splitterBotGeo, M.carbonMatte));
+
+  const splitterLipGeo = buildSurface(36, 8, (u, v) => {
+    const s = lerp(-1, 1, u);
+    const x = s * 0.840;
+    const zFront = evalSplitterFrontZ(s);
+    const ang = lerp(-Math.PI * 0.5, Math.PI * 0.5, v);
+    const y = 0.126 + Math.sin(ang) * 0.012;
+    const z = zFront + Math.cos(ang) * 0.016;
+    return [x, y, z, u * 1.4, v * 0.10];
+  }, false);
+  group.add(new THREE.Mesh(splitterLipGeo, M.carbonGloss));
+
+  // Aletas verticales (endplates) en las esquinas exteriores del splitter frontal
+  const canardOutGeo = buildSurface(12, 6, (u, v) => {
+    const z = lerp(1.92, 2.09, u);
+    const yBot = 0.116;
+    const yTop = 0.138 + Math.pow(1 - u, 1.45) * 0.095;
+    return [0.838, lerp(yTop, yBot, v), z, u * 0.22, v * 0.18];
+  }, false);
+  addMirroredMesh(group, canardOutGeo, M.carbonGloss, 'SplitterCanardOut');
+
+  const canardInGeo = buildSurface(12, 6, (u, v) => {
+    const z = lerp(1.92, 2.09, u);
+    const yBot = 0.116;
+    const yTop = 0.138 + Math.pow(1 - u, 1.45) * 0.095;
+    return [0.824, lerp(yTop, yBot, v), z, u * 0.22, v * 0.18];
+  }, true);
+  addMirroredMesh(group, canardInGeo, M.carbonMatte, 'SplitterCanardIn');
+
+  // Tallado aerodinámico tenso y limpio en puerta (cero en los bordes de entrada y arco delantero)
+  const yMouthTop0 = 0.775;
+  const yMouthBot0 = 0.255;
+  const evalMouthFrontZ = (vm) => lerp(-0.56, -0.60, vm) + Math.pow(Math.sin(vm * Math.PI), 1.15) * 0.105;
+  const evalMouthTopY = (z) => lerp(0.755, yMouthTop0, smoothstep(-0.942, -0.56, z));
+  const evalMouthBotY = (z) => lerp(0.358, yMouthBot0, smoothstep(-0.942, -0.60, z));
+  const evalDoorRearZ = (y) => {
+    if (y >= yMouthTop0) return -0.56;
+    if (y <= yMouthBot0) return -0.60;
+    const vm = clamp((yMouthTop0 - y) / (yMouthTop0 - yMouthBot0), 0, 1);
+    return evalMouthFrontZ(vm);
+  };
+
+  // Estrictamente 0 en y >= yMouthTop0, y <= yMouthBot0 y z >= 0.984 -> CERO escalones!
+  const doorScoop = (z, y) => {
+    if (y >= yMouthTop0 || y <= yMouthBot0) return 0;
+    const yNorm = clamp((y - yMouthBot0) / (yMouthTop0 - yMouthBot0), 0, 1);
+    const yMask = Math.pow(Math.sin(yNorm * Math.PI), 0.90) * (0.68 + 0.32 * smoothstep(0.72, 0.16, yNorm));
+    const zRear = evalMouthFrontZ(1 - yNorm);
+    const zMask = smoothstep(0.96, zRear - 0.02, z);
+    return zMask * yMask * 0.068;
+  };
+
+  /**
+   * 1. FLANCOS ESCULPIDOS UNIFICADOS C1 (CERO PARCHES, CERO COSTURAS ROTAS)
+   */
+  const buildSideFlankSection = (zStart, zEnd, uSteps, evalBottomY, evalTopY, evalOffset, name = 'Flank') => {
+    const outerGeo = buildSurface(uSteps, 26, (u, v) => {
+      const z = lerp(zStart, zEnd, u);
+      const yTop = evalTopY(z);
+      const yBot = evalBottomY(z);
+      const y = lerp(yTop, yBot, v);
+      let x = evalSideX(z, y);
+      if (evalOffset) x += evalOffset(z, y, v);
+      return [x, y, z];
+    }, false);
+    addMirroredMesh(group, outerGeo, M.paint, name);
+  };
+
+  // Tramo 1: Esquina frontal hasta inicio del arco delantero (+1.736 -> +2.12)
+  buildSideFlankSection(1.736, 2.12, 16,
+    z => env.ySill(z) + 0.016,
+    z => env.yBelt(z),
+    (z, y, v) => -smoothstep(1.98, 2.12, z) * Math.pow(v, 1.4) * 0.022,
+    'FrontFlank'
+  );
+
+  // Tramo 2: Arcos de rueda semicirculares exactos con la MISMA función evalSideX
+  const buildWheelArchSkin = (zAxle, yAxle, rArch, name) => {
+    const geo = buildSurface(40, 18, (u, v) => {
+      const theta = lerp(Math.PI, 0, u);
+      const zArch = zAxle + Math.cos(theta) * rArch;
+      const yArch = Math.max(env.ySill(zArch) + 0.016, yAxle + Math.sin(theta) * rArch);
+      const yTop = env.yBelt(zArch);
+      const y = lerp(yTop, yArch, v);
+      const x = evalSideX(zArch, y);
+      return [x, y, zArch];
+    }, false);
+    addMirroredMesh(group, geo, M.paint, name);
+
+    // Pestaña enrollada hacia el interior del paso de rueda (grosor real de chapa)
+    const flangeGeo = buildSurface(40, 5, (u, v) => {
+      const theta = lerp(Math.PI, 0, u);
+      const z = zAxle + Math.cos(theta) * (rArch - v * 0.004);
+      const y = Math.max(env.ySill(z) + 0.014, yAxle + Math.sin(theta) * (rArch - v * 0.004));
+      const x = evalSideX(z, y) - v * 0.056;
+      return [x, y, z];
+    }, false);
+    addMirroredMesh(group, flangeGeo, M.paint, name + 'Flange');
+  };
+  buildWheelArchSkin(DIM.Z_FRONT_AXLE, DIM.R_TIRE_F - DIM.AXLE_DROP, DIM.R_ARCH_F, 'FrontArch');
+  buildWheelArchSkin(DIM.Z_REAR_AXLE, DIM.R_TIRE_R - DIM.AXLE_DROP, DIM.R_ARCH_R, 'RearArch');
+
+  // Tramo 3: Puertas curvilíneas terminando en boca de admisión en media luna (cero corte recto!)
+  const doorGeo = buildSurface(48, 30, (u, v) => {
+    const yApprox = lerp(env.yBelt(-0.56), env.ySill(-0.58) + 0.02, v);
+    const zRear = evalDoorRearZ(yApprox);
+    const z = lerp(zRear, 0.984, u);
+    const y = lerp(env.yBelt(z), env.ySill(z) + 0.02, v);
+    const x = evalSideX(z, y) - doorScoop(z, y);
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, doorGeo, M.paint, 'DoorSkin');
+
+  // Borde enrollado pintado en el canto trasero de la puerta (elimina el filo tipo papel!)
+  const doorReturnGeo = buildSurface(6, 24, (u, v) => {
+    const y = lerp(yMouthTop0, yMouthBot0, v);
+    const zEdge = evalMouthFrontZ(v);
+    const xEdge = evalSideX(zEdge, y) - doorScoop(zEdge, y);
+    const ang = u * Math.PI * 0.5;
+    const x = xEdge - (1 - Math.cos(ang)) * 0.032;
+    const z = zEdge - Math.sin(ang) * 0.028;
+    return [x, y, z];
+  }, true);
+  addMirroredMesh(group, doorReturnGeo, M.paint, 'DoorEdgeReturn');
+
+  // Repisa superior de cintura de puerta (sella el hueco bajo la ventanilla lateral)
+  const beltlineCapGeo = buildSurface(32, 6, (u, v) => {
+    const z = lerp(-0.62, 0.96, u);
+    const xIn = env.xShoulder(z) - 0.175;
+    const xOut = env.xShoulder(z) - 0.010;
+    const x = lerp(xIn, xOut, v);
+    const y = env.yBelt(z) + Math.sin(v * Math.PI) * 0.005;
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, beltlineCapGeo, M.paint, 'BeltlineCap');
+
+  // Línea de corte curva de puerta (shut-line real oscura que sigue la geometría del arco)
+  const doorSeamGeo = buildSurface(2, 22, (u, v) => {
+    const zMid = lerp(0.74, 0.67, v);
+    const z = zMid + lerp(-0.0022, 0.0022, u);
+    const y = lerp(env.yBelt(zMid) - 0.010, env.ySill(zMid) + 0.030, v);
+    const x = evalSideX(z, y) - doorScoop(z, y) + 0.0018;
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, doorSeamGeo, M.chassisBlack, 'DoorSeam', false, false);
+
+  // Cavidad empotrada aerodinámica del tirador en puerta
+  const handlePocketGeo = buildSurface(10, 6, (u, v) => {
+    const z = lerp(-0.34, -0.14, u);
+    const y = lerp(0.735, 0.756, v);
+    const x = evalSideX(z, y) - doorScoop(z, y) + 0.0016;
+    return [x, y, z];
+  }, true);
+  addMirroredMesh(group, handlePocketGeo, M.chassisBlack, 'HandlePocket', false, false);
+
+  /**
+   * 1B. ADMISIÓN LATERAL DE CARBONO ESCULPIDA (MARCO CERRADO, DOBLE ALETA Y PROFUNDA!)
+   */
+  // Puente superior pintado uniendo puerta (-0.56) con borde superior del arco trasero (-0.942)
+  buildSideFlankSection(-0.942, -0.56, 20,
+    z => evalMouthTopY(z),
+    z => env.yBelt(z),
+    null,
+    'IntakeTopBridge'
+  );
+
+  // Faldón inferior pintado ascendente (une base puerta con tangente delantera del arco trasero)
+  buildSideFlankSection(-0.942, -0.60, 20,
+    z => env.ySill(z) + 0.02,
+    z => evalMouthBotY(z),
+    null,
+    'IntakeLowBridge'
+  );
+
+  // Pared interior de carbono mate del túnel de admisión (nace en el canto enrollado de la puerta!)
+  const intakeTunnelGeo = buildSurface(20, 24, (u, v) => {
+    const zFrontInner = evalMouthFrontZ(v) - 0.028;
+    const z = lerp(-0.942, zFrontInner, u);
+    const yTop = evalMouthTopY(z);
+    const yBot = evalMouthBotY(z);
+    const y = lerp(yTop, yBot, v);
+    const xFrontInner = evalSideX(evalMouthFrontZ(v), y) - doorScoop(evalMouthFrontZ(v), y) - 0.032;
+    const xBack = 0.745;
+    const x = lerp(xBack, xFrontInner, Math.pow(u, 0.72));
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, intakeTunnelGeo, M.carbonMatte, 'IntakeTunnel');
+
+  // Carenados superior e inferior en carbono brillo (enmarcan la boca oscura horizontalmente)
+  const intakeTopFrameGeo = buildSurface(18, 8, (u, v) => {
+    const z = lerp(-0.942, -0.56, u);
+    const y = evalMouthTopY(z);
+    const x = lerp(0.745, evalSideX(z, y) + 0.002, v);
+    return [x, y - (1 - v) * 0.008, z];
+  }, true);
+  addMirroredMesh(group, intakeTopFrameGeo, M.carbonGloss, 'IntakeTopFrame');
+
+  const intakeBotFrameGeo = buildSurface(18, 8, (u, v) => {
+    const z = lerp(-0.942, -0.60, u);
+    const y = evalMouthBotY(z);
+    const x = lerp(0.745, evalSideX(z, y) + 0.002, v);
+    return [x, y + (1 - v) * 0.006, z];
+  }, false);
+  addMirroredMesh(group, intakeBotFrameGeo, M.carbonGloss, 'IntakeBotFrame');
+
+  // Moldura vertical trasera en carbono brillo (perfil fino a ras del arco trasero sin bultos!)
+  const intakeRearBezelGeo = buildSurface(6, 20, (u, v) => {
+    const y = lerp(evalMouthTopY(-0.942), evalMouthBotY(-0.942), v);
+    const xOuter = evalSideX(-0.942, y);
+    const x = lerp(xOuter - 0.056, xOuter + 0.001, u);
+    const z = -0.942 + (1 - u) * 0.026;
+    return [x, y, z];
+  }, true);
+  addMirroredMesh(group, intakeRearBezelGeo, M.carbonGloss, 'IntakeRearBezel');
+
+  // Rejilla hexagonal oscura y fondo del radiador empotrados profundamente en el túnel
+  const intakeBackGeo = buildSurface(8, 12, (u, v) => {
+    const x = lerp(0.745, 0.940, u);
+    const y = lerp(0.745, 0.358, v);
+    return [x, y, -0.922];
+  }, true);
+  addMirroredMesh(group, intakeBackGeo, M.chassisBlack, 'IntakeBackWall', false, false);
+
+  const intakeRadGeo = buildSurface(8, 12, (u, v) => {
+    const x = lerp(0.752, 0.922, u);
+    const y = lerp(0.725, 0.382, v);
+    return [x, y, -0.908];
+  }, true);
+  addMirroredMesh(group, intakeRadGeo, M.radiatorMat, 'IntakeRadiator', false, false);
+
+  const intakeGrilleGeo = buildSurface(8, 12, (u, v) => {
+    const x = lerp(0.758, 0.934, u);
+    const y = lerp(0.736, 0.368, v);
+    return [x, y, -0.888];
+  }, true);
+  addMirroredMesh(group, intakeGrilleGeo, M.hexGrille, 'IntakeHexGrille', false, false);
+
+  // Doble aleta divisora aerodinámica horizontal de carbono brillo (con grosor y borde de ataque)
+  const addIntakeBlade = (vLevel, pitchY) => {
+    const zFront = evalMouthFrontZ(vLevel) - 0.04;
+    const bladeTop = buildSurface(12, 8, (u, v) => {
+      const z = lerp(-0.915, zFront, u);
+      const yBase = lerp(evalMouthTopY(z), evalMouthBotY(z), vLevel);
+      const xOut = evalSideX(z, yBase) - 0.008;
+      const x = lerp(0.745, xOut, v);
+      const y = yBase + (1 - v) * 0.016 + (u - 0.5) * pitchY + 0.0055;
+      return [x, y, z, u * 0.45, v * 0.35];
+    }, false);
+    addMirroredMesh(group, bladeTop, M.carbonGloss, 'SideIntakeBladeTop');
+
+    const bladeBot = buildSurface(12, 8, (u, v) => {
+      const z = lerp(-0.915, zFront, u);
+      const yBase = lerp(evalMouthTopY(z), evalMouthBotY(z), vLevel);
+      const xOut = evalSideX(z, yBase) - 0.008;
+      const x = lerp(0.745, xOut, v);
+      const y = yBase + (1 - v) * 0.016 + (u - 0.5) * pitchY - 0.0055;
+      return [x, y, z, u * 0.45, v * 0.35];
+    }, true);
+    addMirroredMesh(group, bladeBot, M.carbonMatte, 'SideIntakeBladeBot');
+
+    const bladeNose = buildSurface(6, 8, (u, v) => {
+      const yBase = lerp(evalMouthTopY(zFront), evalMouthBotY(zFront), vLevel);
+      const xOut = evalSideX(zFront, yBase) - 0.008;
+      const x = lerp(0.745, xOut, v);
+      const ang = lerp(Math.PI * 0.5, -Math.PI * 0.5, u);
+      const yc = yBase + (1 - v) * 0.016 + 0.5 * pitchY;
+      return [x, yc + Math.sin(ang) * 0.0055, zFront + Math.cos(ang) * 0.012, v * 0.35, u * 0.1];
+    }, true);
+    addMirroredMesh(group, bladeNose, M.carbonGloss, 'SideIntakeBladeNose');
+  };
+  addIntakeBlade(0.36, 0.014);
+  addIntakeBlade(0.68, 0.010);
+
+  // Tramo 4: Flanco trasero desde detrás del arco trasero (-2.14 -> -1.738)
+  buildSideFlankSection(-2.14, -1.738, 18,
+    z => env.ySill(z) + 0.02,
+    z => env.yBelt(z),
+    (z, y, v) => -smoothstep(-1.90, -2.14, z) * v * 0.026,
+    'RearFlank'
+  );
+
+  /**
+   * 5. FALDONES LATERALES ESCULPIDOS Y WINGLET AERO INTEGRADO (SIN TRIÁNGULO PLANO!)
+   */
+  const evalSkirtOuterX = (z) => env.xSill(z) + 0.052 + smoothstep(-0.2, -0.88, z) * 0.036;
+  const skirtGeo = buildSurface(32, 8, (u, v) => {
+    const z = lerp(-0.96, 0.99, u);
+    const xIn = env.xSill(z) - 0.18;
+    const xOut = evalSkirtOuterX(z);
+    const x = lerp(xIn, xOut, v);
+    const y = env.ySill(z) + (1 - v) * 0.008 + smoothstep(-0.55, -0.96, z) * v * 0.018;
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, skirtGeo, M.carbonGloss, 'SideSkirt');
+
+  // Winglet/bargeboard aero moldeado en carbono con UV alineada a la misma escala del faldón
+  const evalWingletTopY = (u) => {
+    const z = lerp(-0.938, -0.44, u);
+    return env.ySill(z) + 0.014 + Math.pow(1 - u, 1.85) * 0.145;
+  };
+  const skirtWingOuter = buildSurface(16, 8, (u, v) => {
+    const z = lerp(-0.938, -0.44, u);
+    const yBot = env.ySill(z) + 0.008;
+    const yTop = evalWingletTopY(u);
+    const y = lerp(yTop, yBot, v);
+    const x = evalSkirtOuterX(z) - Math.pow(1 - u, 1.6) * (1 - v) * 0.014;
+    return [x, y, z, u * 0.28, v * 0.48];
+  }, false);
+  addMirroredMesh(group, skirtWingOuter, M.carbonGloss, 'SkirtWingOuter');
+
+  const skirtWingInner = buildSurface(16, 8, (u, v) => {
+    const z = lerp(-0.938, -0.44, u);
+    const yBot = env.ySill(z) + 0.008;
+    const yTop = evalWingletTopY(u);
+    const y = lerp(yTop, yBot, v);
+    const thick = lerp(0.014, 0.006, 1 - v);
+    const x = evalSkirtOuterX(z) - Math.pow(1 - u, 1.6) * (1 - v) * 0.014 - thick;
+    return [x, y, z, u * 0.28, v * 0.48];
+  }, true);
+  addMirroredMesh(group, skirtWingInner, M.carbonMatte, 'SkirtWingInner');
+
+  const skirtWingCap = buildSurface(16, 4, (u, v) => {
+    const z = lerp(-0.938, -0.44, u);
+    const yTop = evalWingletTopY(u);
+    const xOut = evalSkirtOuterX(z) - Math.pow(1 - u, 1.6) * 0.014;
+    const x = lerp(xOut - 0.014, xOut, v);
+    return [x, yTop + Math.sin(v * Math.PI) * 0.004, z, u * 0.28, v * 0.08];
+  }, false);
+  addMirroredMesh(group, skirtWingCap, M.carbonGloss, 'SkirtWingCap');
+
+  /**
+   * 6. CADERAS TRASERAS Y CUBIERTA LATERAL DE CARBONO (SELLADAS SIN HUECOS!)
+   */
+  const evalGlassEdgeX = (z) => lerp(0.30, 0.39, clamp((z + 1.96) / 1.38, 0, 1));
+
+  const rearDeckFlankGeo = buildSurface(44, 18, (u, v) => {
+    const z = lerp(-2.14, -0.56, u);
+    const xIn = env.xCabinBase(z);
+    const xOut = env.xShoulder(z) - 0.012;
+    const x = lerp(xIn, xOut, v);
+    const yIn = lerp(env.yBelt(z) - 0.016, env.yRoofCenter(z) - 0.056, smoothstep(-1.95, -0.56, z));
+    const yOut = env.yBelt(z);
+    const haunch = Math.sin(v * Math.PI) * (0.052 * smoothstep(-2.14, -1.34, z) * smoothstep(-0.52, -1.16, z) + 0.014);
+    const y = lerp(yIn, yOut, Math.pow(v, 0.78)) + haunch;
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, rearDeckFlankGeo, M.paint, 'RearHaunchTop');
+
+  // Carenado sólido de carbono mate cerrando TODO el vano entre el cristal V12 y las caderas
+  const engineDeckSurroundGeo = buildSurface(32, 12, (u, v) => {
+    const z = lerp(-1.96, -0.56, u);
+    const xIn = evalGlassEdgeX(z) - 0.008;
+    const xOut = env.xCabinBase(z) + 0.022;
+    const x = lerp(xIn, xOut, v);
+    const yIn = env.yRoofCenter(z) - 0.032;
+    const yOut = lerp(env.yBelt(z) - 0.022, env.yRoofCenter(z) - 0.062, smoothstep(-1.95, -0.56, z));
+    const y = lerp(yIn, yOut, v) - Math.sin(v * Math.PI) * 0.018;
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, engineDeckSurroundGeo, M.carbonMatte, 'EngineDeckSurround');
+
+  // Marco perimetral oscuro brillante del vano acristalado V12
+  const hatchFrameGeo = buildSurface(30, 4, (u, v) => {
+    const z = lerp(-1.96, -0.58, u);
+    const hw = evalGlassEdgeX(z);
+    const x = lerp(hw - 0.014, hw + 0.022, v);
+    const y = env.yRoofCenter(z) - 0.030 + Math.sin(v * Math.PI) * 0.005;
+    return [x, y, z, u * 0.9, v * 0.08];
+  }, false);
+  addMirroredMesh(group, hatchFrameGeo, M.carbonGloss, 'HatchBezelFrame');
+
+  // Branquias/lamas extractoras de calor empotradas dentro del marco lateral de carbono
+  for (let i = 0; i < 6; i++) {
+    const z = -0.74 - i * 0.175;
+    const xIn = evalGlassEdgeX(z) + 0.028;
+    const xOut = env.xCabinBase(z) - 0.016;
+    const louverW = Math.max(0.09, xOut - xIn);
+    const xC = (xIn + xOut) * 0.5;
+    const yIn = env.yRoofCenter(z) - 0.034;
+    const yOut = lerp(env.yBelt(z) - 0.024, env.yRoofCenter(z) - 0.060, smoothstep(-1.95, -0.56, z));
+    const yC = (yIn + yOut) * 0.5 - 0.002;
+    const tiltZ = Math.atan2(yOut - yIn, Math.max(0.05, xOut - xIn));
+    const slatGeo = buildSurface(4, 4, (u, v) => {
+      const lx = lerp(-louverW * 0.5, louverW * 0.5, v);
+      const lz = lerp(-0.026, 0.026, u);
+      const ly = Math.sin(v * Math.PI) * 0.003;
+      return [lx, ly, lz, v * 0.18, u * 0.06];
+    }, false);
+    const slatR = new THREE.Mesh(slatGeo, M.carbonGloss);
+    slatR.position.set(xC, yC, z);
+    slatR.rotation.set(-0.28, 0.0, tiltZ);
+    slatR.castShadow = true;
+    group.add(slatR);
+    const slatL = new THREE.Mesh(mirrorGeoX(slatGeo), M.carbonGloss);
+    slatL.position.set(-xC, yC, z);
+    slatL.rotation.set(-0.28, 0.0, -tiltZ);
+    slatL.castShadow = true;
+    group.add(slatL);
+  }
+
+  /**
+   * 7. CÚPULA LÁGRIMA (DOUBLE BUBBLE), SNORKEL ESCULPIDO, PILARES A Y HEADER TRASERO
+   */
+  const evalWindshieldEdge = (u, s) => {
+    const z = lerp(0.26, 0.92, u);
+    const halfW = lerp(env.xRoofTop(0.26), env.xCabinBase(0.92), Math.pow(u, 0.75));
+    const x = s * halfW;
+    const zWrap = z - s * s * lerp(0.11, 0.19, u);
+    const y = env.yRoofCenter(z) - s * s * lerp(0.032, 0.048, u);
+    return [x, y, zWrap];
+  };
+
+  // Parabrisas curvo panorámico envolvente
+  const windshieldGeo = buildSurface(28, 28, (u, v) => {
+    const s = lerp(-1, 1, v);
+    const p = evalWindshieldEdge(u, s);
+    return [p[0], p[1], p[2], v, u];
+  }, false);
+  group.add(new THREE.Mesh(windshieldGeo, M.cabinGlass));
+
+  // Panel de torpedo (cowl) negro satinado en base de parabrisas
+  const cowlGeo = buildSurface(24, 6, (u, v) => {
+    const s = lerp(-1, 1, u);
+    const pBase = evalWindshieldEdge(1.0, s);
+    const z = pBase[2] + v * 0.055;
+    const y = pBase[1] - v * 0.018;
+    return [pBase[0], y, z];
+  }, true);
+  group.add(new THREE.Mesh(cowlGeo, M.chassisBlack));
+
+  // Techo de fibra de carbono con sutil escultura "double-bubble" (cero placa plana!)
+  const roofGeo = buildSurface(30, 26, (u, v) => {
+    const z = lerp(-0.52, 0.28, u);
+    const halfW = env.xRoofTop(z);
+    const x = lerp(-halfW, halfW, v);
+    const s = x / Math.max(0.05, halfW);
+    const bubble = Math.sin(Math.min(1, Math.abs(s)) * Math.PI) * 0.015 * smoothstep(-0.52, -0.22, z);
+    const y = env.yRoofCenter(z) - Math.pow(Math.abs(s), 2.2) * 0.036 + bubble;
+    return [x, y, z];
+  }, false);
+  const roofMesh = new THREE.Mesh(roofGeo, M.carbonGloss);
+  roofMesh.castShadow = true; roofMesh.receiveShadow = true;
+  group.add(roofMesh);
+
+  // Toma snorkel dorsal esculpida en forma de lágrima (boca cerrada + aleta divisora + cola integrada!)
+  const evalScoopProfile = (u) => {
+    // u: 0 = cola trasera integrada (-0.60), 1 = boca frontal (+0.08)
+    const z = lerp(-0.60, 0.08, u);
+    const w = lerp(0.024, 0.098, Math.pow(Math.sin(Math.pow(u, 0.78) * Math.PI * 0.92), 0.75)) * (u < 0.08 ? lerp(0.5, 1.0, u / 0.08) : 1.0);
+    const h = lerp(0.002, 0.048, smoothstep(0.0, 0.72, u)) * (u > 0.92 ? lerp(1.0, 0.88, (u - 0.92) / 0.08) : 1.0);
+    return { z, w: Math.max(0.018, w), h };
+  };
+  const roofScoopGeo = buildSurface(28, 16, (u, v) => {
+    const p = evalScoopProfile(u);
+    const s = lerp(-1, 1, v);
+    const x = s * p.w;
+    const crown = Math.pow(Math.max(0, 1 - s * s), 0.62);
+    const y = env.yRoofCenter(p.z) + p.h * crown - 0.002;
+    return [x, y, p.z, u * 0.45, v * 0.25];
+  }, false);
+  const roofScoop = new THREE.Mesh(roofScoopGeo, M.carbonGloss);
+  roofScoop.castShadow = true; roofScoop.receiveShadow = true;
+  group.add(roofScoop);
+
+  // Boca frontal oscura cerrada de la toma cenital + divisor central de carbono
+  const scoopFront = evalScoopProfile(1.0);
+  const scoopMouthGeo = buildSurface(12, 8, (u, v) => {
+    const s = lerp(-1, 1, u);
+    const x = s * scoopFront.w * 0.88;
+    const crown = Math.pow(Math.max(0, 1 - s * s), 0.62);
+    const y = env.yRoofCenter(scoopFront.z) + lerp(0.0, scoopFront.h * 0.86 * crown, v);
+    return [x, y, scoopFront.z - 0.016];
+  }, false);
+  group.add(new THREE.Mesh(scoopMouthGeo, M.chassisBlack));
+  const scoopLipGeo = buildSurface(14, 4, (u, v) => {
+    const s = lerp(-1, 1, u);
+    const x = s * scoopFront.w * lerp(0.88, 1.0, v);
+    const crown = Math.pow(Math.max(0, 1 - s * s), 0.62);
+    const y = env.yRoofCenter(scoopFront.z) + scoopFront.h * crown * lerp(0.86, 1.0, v);
+    return [x, y, scoopFront.z - lerp(0.016, 0.0, v)];
+  }, false);
+  group.add(new THREE.Mesh(scoopLipGeo, M.carbonGloss));
+  const scoopVane = new THREE.Mesh(new THREE.BoxGeometry(0.007, 0.036, 0.045), M.carbonGloss);
+  scoopVane.position.set(0, env.yRoofCenter(scoopFront.z) + 0.018, scoopFront.z - 0.01);
+  group.add(scoopVane);
+
+  // Puente / header trasero de carbono cerrando la unión techo -> luneta V12 y contrafuertes
+  const roofRearHeaderGeo = buildSurface(14, 24, (u, v) => {
+    const z = lerp(-0.62, -0.48, u);
+    const hw = lerp(0.425, 0.445, u);
+    const x = lerp(-hw, hw, v);
+    const s = x / hw;
+    const y = env.yRoofCenter(z) - s * s * 0.036;
+    return [x, y, z, u * 0.16, v * 0.65];
+  }, false);
+  const roofRearHeader = new THREE.Mesh(roofRearHeaderGeo, M.carbonGloss);
+  roofRearHeader.castShadow = true; roofRearHeader.receiveShadow = true;
+  group.add(roofRearHeader);
+
+  // Tercera luz de freno central discreta empotrada en el borde del header trasero
+  const chmsl = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.006, 0.012), M.tailGlow);
+  chmsl.position.set(0, env.yRoofCenter(-0.618) + 0.001, -0.618);
+  group.add(chmsl);
+
+  // Pilares A esculpidos pegados exactamente al borde del parabrisas
+  const aPillarTopGeo = buildSurface(24, 6, (u, v) => {
+    const p = evalWindshieldEdge(u, 1.0);
+    const x = p[0] + lerp(-0.014, 0.048, v);
+    const y = p[1] + Math.sin(v * Math.PI) * 0.008 - v * 0.014;
+    const z = p[2] - v * 0.022;
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, aPillarTopGeo, M.carbonGloss, 'APillar');
+
+  // Arco superior de ventanilla prolongado limpiamente hasta el nacimiento del contrafuerte (-0.52)
+  const roofRailGeo = buildSurface(26, 6, (u, v) => {
+    const z = lerp(-0.52, 0.28, u);
+    const hw = env.xRoofTop(z);
+    const yEdge = env.yRoofCenter(z) - 0.036;
+    const x = hw + lerp(-0.014, 0.036, v);
+    const y = yEdge - v * 0.024 + Math.sin(v * Math.PI) * 0.006;
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, roofRailGeo, M.carbonGloss, 'RoofRail');
+
+  // Borde curvo compartido entre ventanilla lateral y pilar C (CERO huecos ni recortes!)
+  const evalSideWinRearZ = (v) => lerp(-0.62, -0.26, Math.pow(v, 0.82));
+
+  // Ventanillas laterales curvas ahumadas ajustadas al marco A-pillar / RoofRail / C-pillar
+  const sideWinGeo = buildSurface(28, 14, (u, v) => {
+    const zRear = evalSideWinRearZ(v);
+    const zFront = lerp(0.72, 0.20, Math.pow(v, 1.06));
+    const z = lerp(zRear, zFront, u);
+    const yBot = env.yBelt(z) - 0.006;
+    const yTop = env.yRoofCenter(z) - 0.040;
+    const y = lerp(yBot, yTop, v);
+    const xBot = env.xShoulder(z) - 0.165;
+    const xTop = env.xRoofTop(z) - 0.002;
+    const x = lerp(xBot, xTop, Math.pow(v, 0.86)) + Math.sin(v * Math.PI) * 0.016;
+    return [x, y, z];
+  }, true);
+  addMirroredMesh(group, sideWinGeo, M.cabinGlass, 'SideWindow', false, false);
+
+  /**
+   * 8. PILAR C ESCULPIDO CERRADO Y CONTRAFUERTES VOLADORES NACIDOS DEL TECHO
+   */
+  // Pilar C sólido y aerodinámico cerrando por completo detrás de la ventanilla lateral
+  const cPillarOuterGeo = buildSurface(18, 14, (u, v) => {
+    const zLead = evalSideWinRearZ(v);
+    const zTail = lerp(-0.88, -0.52, v);
+    const z = lerp(zTail, zLead, u);
+    const yBot = env.yBelt(z) - 0.008;
+    const yTop = env.yRoofCenter(z) - 0.036;
+    const y = lerp(yBot, yTop, v);
+    const xBot = env.xShoulder(z) - 0.165;
+    const xTop = env.xRoofTop(z) + 0.014;
+    const x = lerp(xBot, xTop, Math.pow(v, 0.84)) + Math.sin(v * Math.PI) * 0.016;
+    return [x, y, z];
+  }, false);
+  addMirroredMesh(group, cPillarOuterGeo, M.paint, 'CPillarOuter');
+
+  // Pared interior oscura que sella el pilar C contra la cubierta lateral de carbono (cero fugas de luz!)
+  const cPillarInnerGeo = buildSurface(12, 14, (u, v) => {
+    const zLead = evalSideWinRearZ(v);
+    const zTail = lerp(-0.88, -0.52, v);
+    const yBot = env.yBelt(zLead) - 0.010;
+    const yTop = env.yRoofCenter(zLead) - 0.038;
+    const y = lerp(yBot, yTop, v);
+    const xOut = lerp(env.xShoulder(zLead) - 0.165, env.xRoofTop(zLead) + 0.014, Math.pow(v, 0.84));
+    const xIn = evalGlassEdgeX(lerp(-0.58, -0.58, v)) + 0.010;
+    const z = lerp(zTail, zLead, u);
+    const x = lerp(xIn, xOut, u);
+    return [x, y, z];
+  }, true);
+  addMirroredMesh(group, cPillarInnerGeo, M.carbonMatte, 'CPillarInnerSeal');
+
+  // Moldura fina de carbono brillo sellando el contorno del pilar C / ventanilla
+  const cPillarTrimGeo = buildSurface(4, 14, (u, v) => {
+    const z = evalSideWinRearZ(v) + lerp(-0.022, 0.004, u);
+    const yBot = env.yBelt(z) - 0.006;
+    const yTop = env.yRoofCenter(z) - 0.038;
+    const y = lerp(yBot, yTop, v);
+    const x = lerp(env.xShoulder(z) - 0.163, env.xRoofTop(z) + 0.012, Math.pow(v, 0.85)) + Math.sin(v * Math.PI) * 0.016 + 0.002;
+    return [x, y, z, u * 0.05, v * 0.4];
+  }, false);
+  addMirroredMesh(group, cPillarTrimGeo, M.carbonGloss, 'CPillarTrim');
+
+  // Contrafuertes voladores tangenciales: nacen suavemente del techo (-0.24) y aterrizan en la cola (-1.96)
+  const evalBut = (u) => {
+    const z = lerp(-1.96, -0.24, u);
+    const xCenter = lerp(0.715, 0.450, Math.pow(u, 0.78));
+    const halfW = lerp(0.068, 0.042, u);
+    const yTop = lerp(0.876, env.yRoofCenter(-0.24) - 0.034, Math.pow(u, 0.88));
+    // Espesor se afina elegantemente en la raíz del techo para eliminar el escalón cuadrado!
+    const thick = lerp(0.036, 0.042, Math.sin(u * Math.PI * 0.72)) * (u > 0.88 ? lerp(1.0, 0.35, (u - 0.88) / 0.12) : 1.0);
+    return { z, xCenter, halfW, yTop, thick };
+  };
+  const butTop = buildSurface(32, 10, (u, v) => {
+    const b = evalBut(u);
+    return [b.xCenter + lerp(-b.halfW, b.halfW, v), b.yTop + Math.sin(v * Math.PI) * 0.012, b.z];
+  }, false);
+  addMirroredMesh(group, butTop, M.paint, 'ButtressTop');
+  const butUnder = buildSurface(32, 10, (u, v) => {
+    const b = evalBut(u);
+    return [b.xCenter + lerp(-b.halfW, b.halfW, v), b.yTop - b.thick, b.z];
+  }, true);
+  addMirroredMesh(group, butUnder, M.carbonGloss, 'ButtressUnder');
+  const butOuter = buildSurface(32, 6, (u, v) => {
+    const b = evalBut(u);
+    return [b.xCenter + b.halfW, lerp(b.yTop, b.yTop - b.thick, v), b.z];
+  }, false);
+  addMirroredMesh(group, butOuter, M.paint, 'ButtressOuter');
+  const butInner = buildSurface(32, 6, (u, v) => {
+    const b = evalBut(u);
+    return [b.xCenter - b.halfW, lerp(b.yTop - b.thick, b.yTop, v), b.z];
+  }, false);
+  addMirroredMesh(group, butInner, M.carbonGloss, 'ButtressInner');
+
+  // Luneta trasera acristalada ahumada sellada entre header (-0.58) y collar trasero (-1.96)
+  const engineHatchGeo = buildSurface(30, 16, (u, v) => {
+    const z = lerp(-1.96, -0.58, u);
+    const hw = evalGlassEdgeX(z);
+    const x = lerp(-hw, hw, v);
+    const s = x / hw;
+    const y = env.yRoofCenter(z) - s * s * 0.030;
+    return [x, y, z];
+  }, false);
+  group.add(new THREE.Mesh(engineHatchGeo, M.engineGlass));
+
+  // Collar trasero oscuro de carbono sellando la unión entre luneta V12 y cola de pato
+  const rearDeckCowlGeo = buildSurface(20, 8, (u, v) => {
+    const x = lerp(-0.56, 0.56, u);
+    const z = lerp(-2.00, -1.86, v);
+    const y = lerp(0.832, 0.822, v) + (1 - Math.abs(x) / 0.56) * 0.010;
+    return [x, y, z];
+  }, true);
+  group.add(new THREE.Mesh(rearDeckCowlGeo, M.carbonMatte));
+
+  /**
+   * 9. ZAGA KAMM-TAIL, COLA DE PATO Y DIFUSOR AGRESIVO DE CARBONO
+   */
+  const tailLipGeo = buildSurface(32, 10, (u, v) => {
+    const s = lerp(-1, 1, u);
+    const x = s * 0.875;
+    const zCurve = -2.14 + s * s * 0.09;
+    const z = lerp(zCurve + 0.24, zCurve, v);
+    const y = lerp(0.822, 0.864, v) + (1 - s * s) * 0.014;
+    return [x, y, z];
+  }, false);
+  const tailLip = new THREE.Mesh(tailLipGeo, M.paint);
+  tailLip.castShadow = true; tailLip.receiveShadow = true;
+  group.add(tailLip);
+
+  const rearCavityGeo = new THREE.PlaneGeometry(1.66, 0.48);
+  const rearCavity = new THREE.Mesh(rearCavityGeo, M.chassisBlack);
+  rearCavity.position.set(0, 0.56, -2.01);
+  rearCavity.rotation.y = Math.PI;
+  group.add(rearCavity);
+  const rearHexMesh = new THREE.Mesh(new THREE.PlaneGeometry(1.62, 0.36), M.hexGrille);
+  rearHexMesh.position.set(0, 0.55, -2.04);
+  rearHexMesh.rotation.y = Math.PI;
+  group.add(rearHexMesh);
+
+  const rearCheekGeo = buildSurface(14, 10, (u, v) => {
+    const x = lerp(0.62, 0.875, u);
+    const y = lerp(0.32, 0.78, v);
+    const z = -2.07 + smoothstep(0.62, 0.875, x) * 0.055;
+    return [x, y, z];
+  }, true);
+  addMirroredMesh(group, rearCheekGeo, M.paint, 'RearCheek');
+
+  const diffRoofGeo = buildSurface(24, 10, (u, v) => {
+    const x = lerp(-0.76, 0.76, u);
+    const z = lerp(-1.72, -2.26, v);
+    const y = lerp(0.115, 0.345, v * v) + (1 - Math.abs(x) / 0.76) * 0.025 * v;
+    return [x, y, z];
+  }, true);
+  const diffRoof = new THREE.Mesh(diffRoofGeo, M.carbonGloss);
+  diffRoof.castShadow = true; diffRoof.receiveShadow = true;
+  group.add(diffRoof);
+
+  const finXs = [-0.66, -0.44, -0.22, 0.22, 0.44, 0.66];
+  finXs.forEach((fx) => {
+    const fShape = new THREE.Shape();
+    fShape.moveTo(0, 0);
+    fShape.lineTo(0.56, 0.03);
+    fShape.lineTo(0.58, 0.24);
+    fShape.quadraticCurveTo(0.30, 0.16, 0, 0.03);
+    fShape.closePath();
+    const fGeo = new THREE.ExtrudeGeometry(fShape, {
+      depth: 0.015, bevelEnabled: true, bevelSize: 0.003, bevelThickness: 0.003, bevelSegments: 2
+    });
+    const fin = new THREE.Mesh(fGeo, M.carbonGloss);
+    fin.rotation.y = Math.PI / 2;
+    fin.position.set(fx - 0.0075, 0.115, -1.72);
+    fin.castShadow = true;
+    group.add(fin);
+  });
+
+  const f1House = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.132, 0.042), M.chassisBlack);
+  f1House.position.set(0, 0.275, -2.23);
+  group.add(f1House);
+  for (let i = 0; i < 4; i++) {
+    const dot = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.018, 0.01), M.rainLightGlow);
+    dot.position.set(0, 0.232 + i * 0.028, -2.252);
+    group.add(dot);
+  }
+
+  /**
+   * 10. ALERÓN TRASERO ACTIVO CON PERFIL ALAR NACA Y PILONES SWAN-NECK EN TITANIO OSCURO
+   */
+  const wingGeo = buildSurface(36, 20, (u, v) => {
+    const s = lerp(-1, 1, u);
+    const x = s * 0.93;
+    const chord = lerp(0.30, 0.24, Math.abs(s) * 0.65);
+    const sweepZ = -2.06 - s * s * 0.06;
+    const theta = v * Math.PI * 2;
+    const xc = 0.5 * (1 - Math.cos(theta));
+    const yt = 0.14 * chord * (1.45 * Math.sqrt(Math.max(0, xc)) - 0.63 * xc - 0.82 * xc * xc);
+    const camber = -0.045 * chord * Math.sin(xc * Math.PI);
+    const ySign = theta < Math.PI ? 1 : -1;
+    const yLocal = camber + ySign * yt;
+    const aoa = 0.17;
+    const zLocal = (xc - 0.4) * chord;
+    const z = sweepZ - (zLocal * Math.cos(aoa) - yLocal * Math.sin(aoa));
+    const y = 1.032 + (zLocal * Math.sin(aoa) + yLocal * Math.cos(aoa)) - s * s * 0.016;
+    return [x, y, z];
+  }, true);
+  const wingBlade = new THREE.Mesh(wingGeo, M.carbonGloss);
+  wingBlade.castShadow = true; wingBlade.receiveShadow = true;
+  group.add(wingBlade);
+
+  const addEndplate = (side) => {
+    const ep = new THREE.Shape();
+    ep.moveTo(0, 0);
+    ep.lineTo(0.34, 0.035);
+    ep.lineTo(0.30, 0.165);
+    ep.quadraticCurveTo(0.14, 0.145, -0.02, 0.072);
+    ep.closePath();
+    const g = new THREE.ExtrudeGeometry(ep, {
+      depth: 0.013, bevelEnabled: true, bevelSize: 0.003, bevelThickness: 0.003, bevelSegments: 2
+    });
+    const m = new THREE.Mesh(g, M.carbonGloss);
+    m.rotation.y = Math.PI / 2;
+    m.position.set(side * 0.935 - (side < 0 ? 0.013 : 0), 0.932, -1.97);
+    m.castShadow = true;
+    group.add(m);
+    const strip = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.028, 0.22), M.paint);
+    strip.position.set(side * 0.946, 1.032, -2.14);
+    strip.rotation.x = -0.17;
+    group.add(strip);
+  };
+  addEndplate(1); addEndplate(-1);
+
+  // Pilones top-mount "Swan-Neck" anclados sobre el collar trasero
+  const addSwanNeck = (xPos) => {
+    const s = new THREE.Shape();
+    s.moveTo(0, 0);
+    s.bezierCurveTo(0.02, 0.12, 0.09, 0.21, 0.22, 0.225);
+    s.lineTo(0.24, 0.185);
+    s.bezierCurveTo(0.14, 0.175, 0.07, 0.10, 0.06, 0);
+    s.closePath();
+    const g = new THREE.ExtrudeGeometry(s, {
+      depth: 0.015, bevelEnabled: true, bevelSize: 0.003, bevelThickness: 0.003, bevelSegments: 2
+    });
+    const m = new THREE.Mesh(g, M.titaniumDark);
+    m.rotation.y = Math.PI / 2;
+    m.position.set(xPos - 0.0075, 0.836, -1.91);
+    m.castShadow = true;
+    group.add(m);
+    const piston = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.009, 0.16, 10), M.chassisBlack);
+    piston.position.set(xPos, 0.922, -1.99);
+    piston.rotation.x = -0.35;
+    group.add(piston);
+  };
+  addSwanNeck(0.32); addSwanNeck(-0.32);
+
+  /**
+   * 11. RETROVISORES AERODINÁMICOS INTEGRADOS A LA LÍNEA DE CINTURA
+   */
+  const addMirror = (side) => {
+    const g = new THREE.Group();
+
+    const mount = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.030, 0.102), M.carbonGloss);
+    mount.position.set(side * 0.862, 0.774, 0.530);
+    mount.rotation.z = -side * 0.18;
+    mount.castShadow = true;
+    g.add(mount);
+
+    const stalkCurve = makeCurve3([
+      [side * 0.854, 0.778, 0.530],
+      [side * 0.926, 0.804, 0.486],
+      [side * 0.992, 0.822, 0.445]
+    ]);
+    const stalkGeo = buildSurface(14, 12, (u, v) => {
+      const p = stalkCurve.getPoint(u);
+      const ang = v * Math.PI * 2;
+      const ry = lerp(0.0105, 0.0080, u);
+      const rz = lerp(0.026, 0.018, u);
+      return [p.x, p.y + Math.sin(ang) * ry, p.z + Math.cos(ang) * rz];
+    }, side < 0);
+    const stalk = new THREE.Mesh(stalkGeo, M.carbonGloss);
+    stalk.castShadow = true;
+    g.add(stalk);
+
+    const capGeo = new THREE.SphereGeometry(0.064, 24, 18);
+    capGeo.scale(1.42, 0.54, 0.80);
+    const cap = new THREE.Mesh(capGeo, M.paint);
+    cap.position.set(side * 1.000, 0.832, 0.440);
+    cap.rotation.y = -side * 0.20;
+    cap.castShadow = true;
+    g.add(cap);
+
+    const lowCap = new THREE.Mesh(capGeo.clone(), M.carbonGloss);
+    lowCap.position.set(side * 1.000, 0.819, 0.436);
+    lowCap.scale.set(1.38, 0.34, 0.76);
+    lowCap.rotation.y = -side * 0.20;
+    g.add(lowCap);
+
+    // Bisel oscuro y espejo cromado retraído dentro de la carcasa (cero círculo blanco sobresaliendo!)
+    const bezel = new THREE.Mesh(new THREE.CircleGeometry(0.044, 18), M.chassisBlack);
+    bezel.scale.set(1.42, 0.62, 1);
+    bezel.position.set(side * 0.996, 0.826, 0.402);
+    bezel.rotation.y = Math.PI - side * 0.20;
+    g.add(bezel);
+
+    const glass = new THREE.Mesh(new THREE.CircleGeometry(0.038, 18), M.mirrorChrome);
+    glass.scale.set(1.42, 0.62, 1);
+    glass.position.set(side * 0.995, 0.826, 0.399);
+    glass.rotation.y = Math.PI - side * 0.20;
+    g.add(glass);
+
+    group.add(g);
+  };
+  addMirror(1); addMirror(-1);
+
+  const badge = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.026, 0.004, 16), M.caliperGold);
+  badge.scale.set(0.8, 1, 1.3);
+  badge.position.set(0, 0.422, 2.208);
+  badge.rotation.x = Math.PI * 0.5 - 0.56;
+  group.add(badge);
+
+  const wiperArm = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.012, 0.68), M.chassisBlack);
+  wiperArm.position.set(0.02, 0.768, 0.835);
+  wiperArm.rotation.set(-0.62, 0.14, 0.08);
+  group.add(wiperArm);
+
+  return group;
+}
+
+// --- C) Ópticas de precisión (Faros LED Matrix afilados + Piloto OLED trasero continuo) ---
+function buildOptics(M) {
+  const group = new THREE.Group();
+  group.name = 'Optics';
+
+  // Faros delanteros estrechos y agresivos con lentes cristalinas sin neblina blanca
+  const addHeadlight = (side) => {
+    const h = new THREE.Group();
+
+    // Carcasa interna oscura empotrada profundamente
+    const bucketGeo = buildSurface(16, 10, (u, v) => {
+      const z = lerp(1.66, 2.13, u);
+      const xIn = env.xHoodEdge(z) + 0.068;
+      const xOut = env.xShoulder(z) - 0.145;
+      const x = side * lerp(xIn, xOut, v);
+      const y = lerp(env.yHoodCenter(z), env.yBelt(z), lerp(0.18, 0.70, v)) - 0.056 + Math.sin(v * Math.PI) * 0.008;
+      return [x, y, z];
+    }, side < 0);
+    h.add(new THREE.Mesh(bucketGeo, M.chassisBlack));
+
+    // Guía LED diurna (DRL) afilada tipo cuchilla
+    const drlCurve = makeCurve3([
+      [side * 0.49, 0.456, 2.09],
+      [side * 0.58, 0.506, 1.98],
+      [side * 0.65, 0.574, 1.85],
+      [side * 0.67, 0.640, 1.70]
+    ]);
+    const drlTube = new THREE.Mesh(new THREE.TubeGeometry(drlCurve, 24, 0.0068, 8, false), M.drlGlow);
+    h.add(drlTube);
+
+    // Triple proyector óptico LED Matrix en biseles titanio oscuro
+    const projPos = [
+      [0.54, 0.500, 2.01],
+      [0.59, 0.542, 1.91],
+      [0.64, 0.592, 1.80]
+    ];
+    projPos.forEach(p => {
+      const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.019, 0.022, 0.044, 16), M.titaniumDark);
+      barrel.rotation.set(Math.PI * 0.48, 0, -side * 0.14);
+      barrel.position.set(side * p[0], p[1] + 0.008, p[2] - 0.005);
+      h.add(barrel);
+      const ledCore = new THREE.Mesh(new THREE.SphereGeometry(0.011, 12, 10), M.projectorGlow);
+      ledCore.position.set(side * p[0], p[1] + 0.010, p[2] + 0.012);
+      h.add(ledCore);
+    });
+
+    // Lente exterior cristalina estrecha a ras de aleta
+    const lensGeo = buildSurface(18, 12, (u, v) => {
+      const z = lerp(1.64, 2.13, u);
+      const xIn = env.xHoodEdge(z) + 0.062;
+      const xOut = env.xShoulder(z) - 0.132;
+      const x = side * lerp(xIn, xOut, v);
+      const y = lerp(env.yHoodCenter(z) + 0.022, env.yBelt(z), lerp(0.18, 0.70, v))
+                + Math.sin(v * Math.PI) * 0.014 + 0.001;
+      return [x, y, z];
+    }, side < 0);
+    h.add(new THREE.Mesh(lensGeo, M.headlightLens));
+
+    group.add(h);
+  };
+  addHeadlight(1); addHeadlight(-1);
+
+  // Barra luminosa OLED continua trasera con aletas segmentadas rubí
+  const tailCurve = makeCurve3([
+    [-0.84, 0.728, -2.04],
+    [-0.62, 0.742, -2.09],
+    [-0.30, 0.750, -2.115],
+    [0.00, 0.752, -2.12],
+    [0.30, 0.750, -2.115],
+    [0.62, 0.742, -2.09],
+    [0.84, 0.728, -2.04]
+  ]);
+  const mainBlade = new THREE.Mesh(new THREE.TubeGeometry(tailCurve, 48, 0.011, 10, false), M.tailGlow);
+  group.add(mainBlade);
+  // Segunda hoja paralela inferior más delgada (firma lumínica hypercar)
+  const lowerTailCurve = makeCurve3([
+    [-0.80, 0.692, -2.04],
+    [-0.58, 0.706, -2.09],
+    [-0.28, 0.714, -2.112],
+    [0.00, 0.716, -2.116],
+    [0.28, 0.714, -2.112],
+    [0.58, 0.706, -2.09],
+    [0.80, 0.692, -2.04]
+  ]);
+  group.add(new THREE.Mesh(new THREE.TubeGeometry(lowerTailCurve, 48, 0.006, 8, false), M.tailGlow));
+
+  // Cubierta de lente ahumada rubí sobre barra trasera
+  const tailCoverGeo = buildSurface(32, 6, (u, v) => {
+    const s = lerp(-1, 1, u);
+    const x = s * 0.85;
+    const y = lerp(0.672, 0.774, v) - s * s * 0.018;
+    const z = -2.132 + s * s * 0.088;
+    return [x, y, z];
+  }, true);
+  group.add(new THREE.Mesh(tailCoverGeo, M.tailLens));
+
+  return group;
+}
+
+// --- D) Vano motor V12 visible a través de la luneta ahumada ---
+function buildEngineBay(M) {
+  const group = new THREE.Group();
+  group.name = 'EngineBayV12';
+
+  // Cortafuegos estructural oscuro hacia el habitáculo + lámina térmica dorada SOLO hacia atrás (-Z)
+  const firewallBack = new THREE.Mesh(new THREE.BoxGeometry(0.90, 0.50, 0.024), M.carbonMatte);
+  firewallBack.position.set(0, 0.58, -0.57);
+  group.add(firewallBack);
+  const firewallFoil = new THREE.Mesh(new THREE.PlaneGeometry(0.76, 0.40), M.goldFoil);
+  firewallFoil.position.set(0, 0.55, -0.584);
+  firewallFoil.rotation.y = Math.PI; // Mira estrictamente hacia el motor (-Z)
+  group.add(firewallFoil);
+
+  // Paredes laterales cerradas del vano motor en carbono mate (sellan debajo de branquias y surround)
+  for (const side of [-1, 1]) {
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.48, 1.38), M.carbonMatte);
+    wall.position.set(side * 0.365, 0.57, -1.24);
+    wall.rotation.y = -side * 0.055;
+    group.add(wall);
+  }
+
+  // Suelo del vano motor oscuro antirreflejos
+  const bayFloor = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.04, 1.38), M.chassisBlack);
+  bayFloor.position.set(0, 0.34, -1.24);
+  group.add(bayFloor);
+
+  // Tapas de válvulas V12 biseladas en Rosso Crinkle + plénums con tapas redondeadas
+  const valveShape = new THREE.Shape();
+  valveShape.moveTo(-0.068, -0.058);
+  valveShape.lineTo(0.068, -0.058);
+  valveShape.lineTo(0.060, 0.058);
+  valveShape.lineTo(-0.060, 0.058);
+  valveShape.closePath();
+  const valveGeo = new THREE.ExtrudeGeometry(valveShape, {
+    depth: 0.76, bevelEnabled: true, bevelSize: 0.012, bevelThickness: 0.016, bevelSegments: 3
+  });
+  valveGeo.center();
+
+  for (const side of [-1, 1]) {
+    const head = new THREE.Mesh(valveGeo, M.valveRed);
+    head.position.set(side * 0.188, 0.585, -1.16);
+    head.rotation.z = side * 0.46;
+    group.add(head);
+
+    // Tres costillas de aluminio mecanizado fresadas sobre cada bancada
+    for (let k = 0; k < 3; k++) {
+      const fin = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.010, 0.72), M.machinedMetal);
+      fin.position.set(side * (0.160 + k * 0.028), 0.654 - k * 0.011, -1.16);
+      fin.rotation.z = side * 0.46;
+      group.add(fin);
+    }
+
+    // Plénum de admisión en carbono brillo + tapas aerodinámicas abombadas (cero tubos huecos!)
+    const plenum = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.062, 0.68, 20), M.carbonGloss);
+    plenum.rotation.x = Math.PI / 2;
+    plenum.position.set(side * 0.105, 0.710, -1.16);
+    group.add(plenum);
+
+    const frontCap = new THREE.Mesh(new THREE.SphereGeometry(0.062, 18, 14), M.carbonGloss);
+    frontCap.scale.set(1.0, 0.88, 0.95);
+    frontCap.position.set(side * 0.105, 0.710, -0.82);
+    group.add(frontCap);
+
+    const rearCap = new THREE.Mesh(new THREE.SphereGeometry(0.052, 16, 12), M.carbonGloss);
+    rearCap.scale.set(1.0, 0.88, 0.78);
+    rearCap.position.set(side * 0.105, 0.710, -1.50);
+    group.add(rearCap);
+
+    // Raíl de inyección anodizado rojo y 6 conductos/mariposas individuales por bancada
+    const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.70, 10), M.anodizedRed);
+    rail.rotation.x = Math.PI / 2;
+    rail.position.set(side * 0.162, 0.652, -1.16);
+    group.add(rail);
+
+    for (let r = 0; r < 6; r++) {
+      const zR = -0.84 - r * 0.125;
+      const runner = new THREE.Mesh(new THREE.CylinderGeometry(0.021, 0.019, 0.11, 12), M.machinedMetal);
+      runner.position.set(side * 0.138, 0.655, zR);
+      runner.rotation.z = -side * 0.35;
+      group.add(runner);
+    }
+  }
+
+  // Tubo transversal equilibrador de titanio uniendo ambos plénums frontales tras el snorkel
+  const crossover = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.22, 14), M.titaniumDark);
+  crossover.rotation.z = Math.PI / 2;
+  crossover.position.set(0, 0.710, -0.85);
+  group.add(crossover);
+
+  // Barra de torretas X-Brace de titanio ANCLADA a 4 soportes mecanizados (cero barras flotantes!)
+  const addAnchoredStrut = (pA, pB) => {
+    const curve = new THREE.LineCurve3(pA, pB);
+    const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 2, 0.0115, 12, false), M.machinedMetal);
+    tube.castShadow = true;
+    group.add(tube);
+
+    // Soportes CNC fijados a la estructura del vano motor en ambos extremos
+    [pA, pB].forEach(pt => {
+      const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.036, 0.048), M.titaniumDark);
+      bracket.position.set(pt.x, pt.y - 0.012, pt.z);
+      group.add(bracket);
+      const bolt = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.014, 6), M.machinedMetal);
+      bolt.position.set(pt.x, pt.y + 0.009, pt.z);
+      group.add(bolt);
+    });
+  };
+  const fl = new THREE.Vector3(-0.345, 0.822, -0.71);
+  const fr = new THREE.Vector3(0.345, 0.822, -0.71);
+  const rl = new THREE.Vector3(-0.305, 0.778, -1.54);
+  const rr = new THREE.Vector3(0.305, 0.778, -1.54);
+  addAnchoredStrut(fl, rr);
+  addAnchoredStrut(fr, rl);
+
+  // Nudo central CNC fresado uniendo las dos barras de la X-Brace
+  const xCenter = fl.clone().add(rr).multiplyScalar(0.5);
+  const centerNode = new THREE.Mesh(new THREE.CylinderGeometry(0.034, 0.034, 0.022, 8), M.titaniumDark);
+  centerNode.position.copy(xCenter);
+  centerNode.rotation.x = 0.05;
+  group.add(centerNode);
+  const centerCap = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.026, 12), M.caliperGold);
+  centerCap.position.copy(xCenter);
+  centerCap.rotation.x = 0.05;
+  group.add(centerCap);
+
+  // Tapón de aceite dorado CNC
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 0.022, 12), M.caliperGold);
+  cap.position.set(0.22, 0.672, -0.88);
+  group.add(cap);
+
+  return group;
+}
+
+// --- E) Sistema de escape cuádruple elevado de titanio Inconel quemado ---
+function buildExhaust(M) {
+  const group = new THREE.Group();
+  group.name = 'Exhaust';
+
+  // Marco hexagonal envolvente de carbono para salidas centrales elevadas
+  const surrShape = new THREE.Shape();
+  surrShape.moveTo(-0.34, 0.075);
+  surrShape.lineTo(0.34, 0.075);
+  surrShape.lineTo(0.38, 0.0);
+  surrShape.lineTo(0.34, -0.075);
+  surrShape.lineTo(-0.34, -0.075);
+  surrShape.lineTo(-0.38, 0.0);
+  surrShape.closePath();
+  const hole = new THREE.Path();
+  hole.moveTo(-0.31, 0.052);
+  hole.lineTo(0.31, 0.052);
+  hole.lineTo(0.345, 0.0);
+  hole.lineTo(0.31, -0.052);
+  hole.lineTo(-0.31, -0.052);
+  hole.lineTo(-0.345, 0.0);
+  hole.closePath();
+  surrShape.holes.push(hole);
+  const surrGeo = new THREE.ExtrudeGeometry(surrShape, {
+    depth: 0.08, bevelEnabled: true, bevelSize: 0.008, bevelThickness: 0.008, bevelSegments: 3
+  });
+  const surround = new THREE.Mesh(surrGeo, M.carbonGloss);
+  surround.position.set(0, 0.565, -2.115);
+  group.add(surround);
+
+  // 4 colas cilíndricas finas de titanio con degradado térmico azul-violeta-dorado
+  const sootInnerMat = M.sootBlack.clone();
+  sootInnerMat.side = THREE.BackSide;
+  const pipeXs = [-0.21, -0.07, 0.07, 0.21];
+  pipeXs.forEach((px, idx) => {
+    const outerR = idx === 1 || idx === 2 ? 0.050 : 0.044;
+    const pipeGeo = new THREE.CylinderGeometry(outerR, outerR * 0.96, 0.24, 28, 1, true);
+    pipeGeo.rotateX(Math.PI / 2);
+    // Remap UV para que el gradiente térmico recorra longitudinalmente el tubo
+    const uv = pipeGeo.attributes.uv;
+    for (let i = 0; i < uv.count; i++) {
+      const oldV = uv.getY(i);
+      uv.setXY(i, 1 - oldV, 0.5);
+    }
+    const tip = new THREE.Mesh(pipeGeo, M.exhaustTitanium);
+    tip.position.set(px, 0.565, -2.04);
+    group.add(tip);
+
+    // Anillo biselado de labio delgado metálico
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(outerR - 0.001, 0.0035, 10, 28), M.machinedMetal);
+    rim.position.set(px, 0.565, -2.16);
+    group.add(rim);
+
+    // Interior oscuro de hollín y tapa de fondo para evitar transparencias
+    const inner = new THREE.Mesh(new THREE.CylinderGeometry(outerR - 0.004, outerR - 0.006, 0.23, 20, 1, true), sootInnerMat);
+    inner.rotation.x = Math.PI / 2;
+    inner.position.set(px, 0.565, -2.04);
+    group.add(inner);
+
+    const plug = new THREE.Mesh(new THREE.CircleGeometry(outerR - 0.005, 20), M.sootBlack);
+    plug.position.set(px, 0.565, -1.925);
+    plug.rotation.y = Math.PI;
+    group.add(plug);
+  });
+
+  return group;
+}
+
+// --- F) Habitáculo completo (mampara trasera oscura, roll hoops, asientos, volante) ---
+function buildInterior(M) {
+  const group = new THREE.Group();
+  group.name = 'Interior';
+
+  // Mampara trasera cerrada en Alcántara/carbono (bloquea por completo el cortafuegos dorado y huecos laterales!)
+  const bulkhead = new THREE.Mesh(new THREE.PlaneGeometry(1.58, 0.78), M.alcantara);
+  bulkhead.position.set(0, 0.59, -0.45);
+  group.add(bulkhead);
+
+  // Dos arcos de seguridad (roll hoops) sutiles tras los reposacabezas
+  for (const sx of [-0.33, 0.33]) {
+    const hoop = new THREE.Mesh(new THREE.TorusGeometry(0.115, 0.018, 10, 20, Math.PI), M.carbonGloss);
+    hoop.position.set(sx, 0.80, -0.35);
+    group.add(hoop);
+  }
+
+  // Suelo y túnel central alto de fibra de carbono
+  const tunnel = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.24, 1.38), M.carbonGloss);
+  tunnel.position.set(0, 0.29, 0.10);
+  group.add(tunnel);
+
+  // Dos asientos bucket envolventes en Alcántara y respaldo de carbono
+  const addSeat = (xPos) => {
+    const s = new THREE.Group();
+    const cushion = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.075, 0.44), M.alcantara);
+    cushion.position.set(0, 0.25, 0.06);
+    cushion.rotation.x = -0.14;
+    s.add(cushion);
+
+    // Orejeras laterales del asiento
+    for (const bs of [-1, 1]) {
+      const bolster = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.16, 0.42), M.alcantara);
+      bolster.position.set(bs * 0.18, 0.30, 0.06);
+      bolster.rotation.set(-0.14, 0, -bs * 0.24);
+      s.add(bolster);
+    }
+
+    // Respaldo esculpido inclinado con reposacabezas integrado
+    const back = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.64, 0.085), M.alcantara);
+    back.position.set(0, 0.56, -0.22);
+    back.rotation.x = -0.34;
+    s.add(back);
+    const shellBack = new THREE.Mesh(new THREE.BoxGeometry(0.41, 0.66, 0.025), M.carbonGloss);
+    shellBack.position.set(0, 0.555, -0.268);
+    shellBack.rotation.x = -0.34;
+    s.add(shellBack);
+
+    // Franja vertical carmesí central de asiento de competición
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.56, 0.01), M.anodizedRed);
+    stripe.position.set(0, 0.56, -0.175);
+    stripe.rotation.x = -0.34;
+    s.add(stripe);
+
+    s.position.x = xPos;
+    group.add(s);
+  };
+  addSeat(-0.33); addSeat(0.33);
+
+  // Salpicadero curvado en Alcántara
+  const dashGeo = buildSurface(16, 12, (u, v) => {
+    const x = lerp(-0.66, 0.66, u);
+    const z = lerp(0.46, 0.72, v) - Math.pow(x / 0.66, 2) * 0.08;
+    const y = lerp(0.64, 0.70, v) - Math.pow(x / 0.66, 2) * 0.04;
+    return [x, y, z];
+  }, true);
+  group.add(new THREE.Mesh(dashGeo, M.alcantara));
+
+  // Pantalla de instrumentación digital curvada flotante (lado izquierdo conductor)
+  const cluster = new THREE.Mesh(new THREE.PlaneGeometry(0.28, 0.105), M.clusterMat);
+  cluster.position.set(-0.33, 0.705, 0.51);
+  cluster.rotation.set(-0.18, Math.PI, 0);
+  group.add(cluster);
+
+  // Volante plano deportivo en Alcántara/carbono (aros más llenos, radios sin glare)
+  const wheelGrp = new THREE.Group();
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.142, 0.023, 14, 36), M.alcantara);
+  wheelGrp.add(rim);
+  const topMark = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.048, 0.044), M.anodizedRed);
+  topMark.position.y = 0.142;
+  wheelGrp.add(topMark);
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.058, 0.038, 18), M.carbonGloss);
+  hub.rotation.x = Math.PI / 2;
+  wheelGrp.add(hub);
+  for (const ps of [-1, 1]) {
+    const paddle = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.095, 0.008), M.titaniumDark);
+    paddle.position.set(ps * 0.088, 0.01, 0.04);
+    wheelGrp.add(paddle);
+    const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.026, 0.020), M.carbonGloss);
+    spoke.position.set(ps * 0.075, -0.01, 0);
+    wheelGrp.add(spoke);
+  }
+  wheelGrp.position.set(-0.33, 0.655, 0.36);
+  wheelGrp.rotation.x = -0.34;
+  group.add(wheelGrp);
+
+  // Espejo retrovisor interior suspendido del borde superior del parabrisas
+  const rearView = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.042, 0.025), M.chassisBlack);
+  rearView.position.set(0, 0.96, 0.42);
+  group.add(rearView);
+
+  return group;
+}
+
+// --- G) Llantas forjadas cóncavas Twin-Y, neumáticos, frenos cerámicos y pinzas ---
+function buildWheelAssembly(side, isFront, M) {
+  const wheel = new THREE.Group();
+  const rTire = isFront ? DIM.R_TIRE_F : DIM.R_TIRE_R;
+  const rRim = isFront ? DIM.R_RIM_F : DIM.R_RIM_R;
+  const width = isFront ? DIM.W_TIRE_F : DIM.W_TIRE_R;
+  const hw = width / 2;
+  const concavity = isFront ? 0.038 : 0.092; // Trasera profundamente cóncava!
+
+  // Subgrupo giratorio: neumático + barril + radios Y + tuerca center-lock + disco
+  const rotating = new THREE.Group();
+
+  // 1. Perfil del neumático mediante LatheGeometry con flanco abombado real
+  const sidePts = [];
+  const crownHalf = hw - 0.016;
+  sidePts.push(new THREE.Vector2(rRim - 0.002, -hw + 0.006));
+  sidePts.push(new THREE.Vector2(rRim + 0.016, -hw));
+  sidePts.push(new THREE.Vector2((rRim + rTire) * 0.52, -hw - 0.008)); // Flanco abombado
+  sidePts.push(new THREE.Vector2(rTire - 0.010, -crownHalf - 0.005));
+  sidePts.push(new THREE.Vector2(rTire, -crownHalf));
+  // Tapa interior opuesta
+  const sideGeo1 = new THREE.LatheGeometry(sidePts, 56);
+  sideGeo1.rotateZ(Math.PI / 2);
+  rotating.add(new THREE.Mesh(sideGeo1, M.tireSidewall));
+  const sidePtsR = sidePts.map(p => new THREE.Vector2(p.x, -p.y)).reverse();
+  const sideGeo2 = new THREE.LatheGeometry(sidePtsR, 56);
+  sideGeo2.rotateZ(Math.PI / 2);
+  rotating.add(new THREE.Mesh(sideGeo2, M.tireSidewall));
+
+  // Banda de rodadura texturizada con canales longitudinales reales
+  const treadPts = [
+    new THREE.Vector2(rTire, -crownHalf),
+    new THREE.Vector2(rTire + 0.002, 0),
+    new THREE.Vector2(rTire, crownHalf)
+  ];
+  const treadGeo = new THREE.LatheGeometry(treadPts, 64);
+  treadGeo.rotateZ(Math.PI / 2);
+  const treadMesh = new THREE.Mesh(treadGeo, M.tireTread);
+  treadMesh.castShadow = true; treadMesh.receiveShadow = true;
+  rotating.add(treadMesh);
+
+  // 2. Barril de llanta escalonado forjado (LatheGeometry)
+  const rimPts = [
+    new THREE.Vector2(rRim - 0.022, -hw + 0.014),
+    new THREE.Vector2(rRim + 0.004, -hw + 0.012),
+    new THREE.Vector2(rRim + 0.004, -hw + 0.026),
+    new THREE.Vector2(rRim - 0.014, -hw + 0.036),
+    new THREE.Vector2(rRim - 0.018, hw - 0.042),
+    new THREE.Vector2(rRim - 0.002, hw - 0.022),
+    new THREE.Vector2(rRim + 0.005, hw - 0.012),
+    new THREE.Vector2(rRim - 0.009, hw - 0.006),
+    new THREE.Vector2(rRim - 0.018, hw - 0.018)
+  ];
+  const barrelGeo = new THREE.LatheGeometry(rimPts, 56);
+  barrelGeo.rotateZ(Math.PI / 2);
+  const barrel = new THREE.Mesh(barrelGeo, M.wheelBronze);
+  barrel.castShadow = true; barrel.receiveShadow = true;
+  rotating.add(barrel);
+
+  // Anillo exterior diamantado brillante fino (lip pinstripe)
+  const lipRing = new THREE.Mesh(new THREE.TorusGeometry(rRim - 0.003, 0.0042, 10, 56), M.machinedMetal);
+  lipRing.rotation.y = Math.PI / 2;
+  lipRing.position.x = side * (hw - 0.009);
+  rotating.add(lipRing);
+
+  // 3. 10 Radios forjados Twin-Y cóncavos esculpidos
+  const hubX = side * (hw - 0.026 - concavity);
+  const lipX = side * (hw - 0.018);
+  for (let i = 0; i < 5; i++) {
+    const baseAngle = (i / 5) * Math.PI * 2;
+    for (const branch of [-1, 1]) {
+      const a0 = baseAngle + branch * 0.07;
+      const a1 = baseAngle + branch * 0.285;
+      const midA = lerp(a0, a1, 0.48);
+      const r0 = 0.068;
+      const r1 = rRim - 0.014;
+      const rm = lerp(r0, r1, 0.50);
+      const midX = lerp(hubX, lipX, 0.58);
+      const curve = makeCurve3([
+        [hubX, Math.sin(a0) * r0, Math.cos(a0) * r0],
+        [midX, Math.sin(midA) * rm, Math.cos(midA) * rm],
+        [lipX, Math.sin(a1) * r1, Math.cos(a1) * r1]
+      ]);
+      const spokeGeo = new THREE.TubeGeometry(curve, 12, isFront ? 0.0115 : 0.0128, 8, false);
+      const spoke = new THREE.Mesh(spokeGeo, M.wheelBronze);
+      spoke.castShadow = true; spoke.receiveShadow = true;
+      rotating.add(spoke);
+    }
+  }
+
+  // 4. Sistema monotuerca Center-Lock (código color competición derecha/izquierda)
+  const hubPlate = new THREE.Mesh(new THREE.CylinderGeometry(0.072, 0.076, 0.044, 24), M.wheelBronze);
+  hubPlate.rotation.z = Math.PI / 2;
+  hubPlate.position.x = hubX - side * 0.012;
+  rotating.add(hubPlate);
+
+  const lockNut = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.042, 0.032, 6), M.titaniumDark);
+  lockNut.rotation.z = Math.PI / 2;
+  lockNut.position.x = hubX + side * 0.022;
+  rotating.add(lockNut);
+
+  const lockColor = side > 0 ? M.anodizedRed : M.anodizedBlue;
+  const lockRing = new THREE.Mesh(new THREE.TorusGeometry(0.043, 0.008, 12, 24), lockColor);
+  lockRing.rotation.y = Math.PI / 2;
+  lockRing.position.x = hubX + side * 0.013;
+  rotating.add(lockRing);
+
+  // Válvula metálica diminuta en el interior del barril
+  const valve = new THREE.Mesh(new THREE.CylinderGeometry(0.0032, 0.0032, 0.024, 8), M.machinedMetal);
+  valve.position.set(side * (hw - 0.034), -(rRim - 0.024), 0);
+  rotating.add(valve);
+
+  // 5. Disco de freno carbonocerámico flotante + campana de aluminio y tornillos
+  const rRotor = isFront ? 0.205 : 0.192;
+  const rotorX = side * (hw - 0.078 - concavity * 0.6);
+  const discGeo = new THREE.CylinderGeometry(rRotor, rRotor, 0.032, 48);
+  discGeo.rotateZ(Math.PI / 2);
+  const discMesh = new THREE.Mesh(discGeo, M.brakeRotor);
+  discMesh.position.x = rotorX;
+  rotating.add(discMesh);
+
+  const hat = new THREE.Mesh(new THREE.CylinderGeometry(0.102, 0.108, 0.046, 24), M.chassisBlack);
+  hat.rotation.z = Math.PI / 2;
+  hat.position.x = rotorX + side * 0.005;
+  rotating.add(hat);
+  for (let b = 0; b < 10; b++) {
+    const ba = (b / 10) * Math.PI * 2;
+    const bobbin = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, 0.008, 8), M.machinedMetal);
+    bobbin.rotation.z = Math.PI / 2;
+    bobbin.position.set(rotorX + side * 0.028, Math.sin(ba) * 0.108, Math.cos(ba) * 0.108);
+    rotating.add(bobbin);
+  }
+
+  wheel.add(rotating);
+
+  // 6. Pinza de freno monobloque FIJA (no rota, sesgada hacia el centro de batalla!)
+  const calArc = isFront ? 1.18 : 0.96;
+  const startAng = isFront ? Math.PI - calArc / 2 : -calArc / 2;
+  const calShape = new THREE.Shape();
+  calShape.absarc(0, 0, rRotor + 0.028, startAng, startAng + calArc, false);
+  calShape.absarc(0, 0, rRotor - 0.056, startAng + calArc, startAng, true);
+  calShape.closePath();
+  const calGeo = new THREE.ExtrudeGeometry(calShape, {
+    depth: 0.072, bevelEnabled: true, bevelSize: 0.008, bevelThickness: 0.008, bevelSegments: 3
+  });
+  calGeo.center();
+  calGeo.rotateY(Math.PI / 2);
+  const caliper = new THREE.Mesh(calGeo, M.caliperGold);
+  caliper.position.set(rotorX, 0, isFront ? -(rRotor - 0.015) : (rRotor - 0.015));
+  caliper.castShadow = true;
+  wheel.add(caliper);
+
+  // Brazo de suspensión de doble horquilla apenas visible detrás del disco
+  const wishbone = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.24, 8), M.machinedMetal);
+  wishbone.rotation.z = Math.PI / 2;
+  wishbone.position.set(-side * 0.10, -0.09, 0.04);
+  wheel.add(wishbone);
+
+  return wheel;
+}
+
+/**
+ * ============================================================================
+ * 6. ENSAMBLAJE DE ESCENA, ILUMINACIÓN AVANZADA, POSPROCESADO Y CONTROL
+ * ============================================================================
+ */
+function init() {
+  const renderer = new THREE.WebGLRenderer({
+    antialias: true,
+    powerPreference: 'high-performance',
+    alpha: false
+  });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.02;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  document.body.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  // Vacío de estudio oscuro puro sin fondo ni horizonte ni objetos
+  scene.background = new THREE.Color(0x050608);
+
+  const aspect = window.innerWidth / window.innerHeight;
+  const camera = new THREE.PerspectiveCamera(34, aspect, 0.12, 45);
+  // Adaptación de distancia para móviles verticales sin recorte lateral
+  const distScale = aspect < 1 ? Math.min(2.05, (1.0 / aspect) * 0.92) : 1.0;
+  camera.position.set(3.38 * distScale, 0.96 * Math.min(1.25, distScale), 3.85 * distScale);
+
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.target.set(0, 0.44, -0.04);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.048;
+  controls.enablePan = false;
+  controls.minDistance = 2.65;
+  controls.maxDistance = 11.5;
+  controls.minPolarAngle = 0.08;
+  controls.maxPolarAngle = Math.PI * 0.5 - 0.015; // Evita atravesar el plano invisible inferior
+  controls.autoRotate = true;
+  controls.autoRotateSpeed = 0.42; // Rotación muy sutil para apreciar los reflejos líquidos
+  controls.update();
+
+  // Pausa inmediata y permanente del auto-giro en cuanto el usuario interactúa
+  const stopAutoRotate = () => { controls.autoRotate = false; };
+  renderer.domElement.addEventListener('pointerdown', stopAutoRotate, { once: true });
+  renderer.domElement.addEventListener('wheel', stopAutoRotate, { once: true });
+  renderer.domElement.addEventListener('touchstart', stopAutoRotate, { once: true });
+
+  // Entorno HDR de estudio automotriz y materiales
+  scene.environment = createStudioEnvironment(renderer);
+  const T = createTextures(renderer.capabilities.getMaxAnisotropy());
+  const M = createMaterials(T);
+
+  // Iluminación física contenida (el grueso del realismo proviene del PMREM HDR)
+  const keyLight = new THREE.DirectionalLight(0xfff5ea, 1.18);
+  keyLight.position.set(4.5, 6.2, 4.2);
+  keyLight.castShadow = true;
+  keyLight.shadow.mapSize.set(2048, 2048);
+  keyLight.shadow.camera.near = 1;
+  keyLight.shadow.camera.far = 18;
+  const sc = 3.2;
+  keyLight.shadow.camera.left = -sc;
+  keyLight.shadow.camera.right = sc;
+  keyLight.shadow.camera.top = sc;
+  keyLight.shadow.camera.bottom = -sc;
+  keyLight.shadow.bias = -0.0002;
+  keyLight.shadow.normalBias = 0.024;
+  keyLight.shadow.radius = 2.8;
+  scene.add(keyLight);
+
+  // Luz de perfil fría trasera (separa la silueta del fondo oscuro sin saturar bordes)
+  const rimLight = new THREE.DirectionalLight(0xbcd4ff, 0.88);
+  rimLight.position.set(-4.8, 3.4, -4.6);
+  scene.add(rimLight);
+
+  // Luz sutil de realce lateral para llantas y discos cerámicos
+  const wheelFill = new THREE.DirectionalLight(0xeef4ff, 0.42);
+  wheelFill.position.set(5.0, 0.85, 0.6);
+  scene.add(wheelFill);
+
+  // Luz puntual interior del vano motor V12 (suave y focalizada para evitar brillo beige en el suelo)
+  const engineGlow = new THREE.PointLight(0xffdcb0, 0.34, 1.45, 2);
+  engineGlow.position.set(0, 0.74, -1.16);
+  scene.add(engineGlow);
+
+  // Sombra invisible multi-lóbulo AO bajo los neumáticos (sin suelo visible!)
+  const aoPlane = new THREE.Mesh(
+    new THREE.PlaneGeometry(3.4, 6.2),
+    new THREE.MeshBasicMaterial({ map: T.groundAO, transparent: true, opacity: 0.92, depthWrite: false })
+  );
+  aoPlane.rotation.x = -Math.PI / 2;
+  aoPlane.position.y = 0.001;
+  scene.add(aoPlane);
+
+  const shadowCatcher = new THREE.Mesh(
+    new THREE.PlaneGeometry(8, 10),
+    new THREE.ShadowMaterial({ opacity: 0.52 })
+  );
+  shadowCatcher.rotation.x = -Math.PI / 2;
+  shadowCatcher.position.y = 0.002;
+  shadowCatcher.receiveShadow = true;
+  scene.add(shadowCatcher);
+
+  // Ensamblaje maestro del superdeportivo
+  const car = new THREE.Group();
+  car.name = 'Hypercar';
+  car.add(buildChassisCore(M));
+  car.add(buildBodywork(M));
+  car.add(buildOptics(M));
+  car.add(buildEngineBay(M));
+  car.add(buildExhaust(M));
+  car.add(buildInterior(M));
+  // Cuatro conjuntos de rueda (20" delante / 21" detrás) con ligero giro de dirección dinámico
+  const wFR = buildWheelAssembly(1, true, M);
+  wFR.position.set(DIM.X_WHEEL_F, DIM.R_TIRE_F - DIM.AXLE_DROP, DIM.Z_FRONT_AXLE);
+  wFR.rotation.y = 0.095;
+  car.add(wFR);
+  const wFL = buildWheelAssembly(-1, true, M);
+  wFL.position.set(-DIM.X_WHEEL_F, DIM.R_TIRE_F - DIM.AXLE_DROP, DIM.Z_FRONT_AXLE);
+  wFL.rotation.y = 0.095;
+  car.add(wFL);
+  const wRR = buildWheelAssembly(1, false, M);
+  wRR.position.set(DIM.X_WHEEL_R, DIM.R_TIRE_R - DIM.AXLE_DROP, DIM.Z_REAR_AXLE);
+  car.add(wRR);
+  const wRL = buildWheelAssembly(-1, false, M);
+  wRL.position.set(-DIM.X_WHEEL_R, DIM.R_TIRE_R - DIM.AXLE_DROP, DIM.Z_REAR_AXLE);
+  car.add(wRL);
+
+  scene.add(car);
+
+  // Posprocesado HDR con MSAA (antialiasing de hardware) + Bloom quirúrgico exclusivo para LEDs
+  let composer = null;
+  let bloomPass = null;
+  try {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const dpr = renderer.getPixelRatio();
+    const maxSamples = renderer.capabilities.isWebGL2 ? Math.min(4, renderer.capabilities.maxSamples || 0) : 0;
+    const rt = new THREE.WebGLRenderTarget(w * dpr, h * dpr, {
+      type: THREE.HalfFloatType,
+      samples: maxSamples
+    });
+    composer = new EffectComposer(renderer, rt);
+    composer.setPixelRatio(dpr);
+    composer.setSize(w, h);
+    composer.addPass(new RenderPass(scene, camera));
+    // Umbral calibrado (2.85) para reservar el bloom únicamente a faros LED y barra trasera OLED
+    bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.16, 0.26, 2.85);
+    composer.addPass(bloomPass);
+    composer.addPass(new OutputPass());
+  } catch (e) {
+    composer = null;
+  }
+
+  // Redimensionado fluido total
+  const onResize = () => {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    renderer.setPixelRatio(dpr);
+    renderer.setSize(w, h);
+    if (composer) {
+      composer.setPixelRatio(dpr);
+      composer.setSize(w, h);
+      if (bloomPass) bloomPass.resolution.set(w, h);
+    }
+  };
+  window.addEventListener('resize', onResize);
+
+  // Primer render inmediato y aparición elegante del lienzo
+  const renderFrame = () => {
+    if (composer) composer.render();
+    else renderer.render(scene, camera);
+  };
+  renderFrame();
+  renderer.domElement.classList.add('ready');
+
+  // Bucle de animación suave
+  const animate = () => {
+    requestAnimationFrame(animate);
+    controls.update();
+    renderFrame();
+  };
+  animate();
+}
+
+const boot = () => {
+  try {
+    init();
+  } catch (err) {
+    console.error('WebGL initialization error:', err);
+  }
+};
+
+if (document.readyState === 'complete') {
+  boot();
+} else {
+  window.addEventListener('load', boot);
+}
+</script>
+</body>
+</html>

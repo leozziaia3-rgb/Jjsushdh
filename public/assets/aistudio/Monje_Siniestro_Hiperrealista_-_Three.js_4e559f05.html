@@ -1,0 +1,3677 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Monje Siniestro Hiperrealista - Three.js</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #030304;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+      touch-action: none;
+    }
+    canvas:active { cursor: grabbing; }
+
+    /* Dos únicos controles minimalistas integrados con la estética oscura/bronce */
+    .controls {
+      position: fixed;
+      left: 50%;
+      bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+      transform: translateX(-50%);
+      display: flex;
+      gap: 6px;
+      padding: 5px;
+      border-radius: 999px;
+      background: rgba(8, 7, 8, 0.74);
+      border: 1px solid rgba(154, 124, 84, 0.26);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.75);
+      z-index: 10;
+      touch-action: manipulation;
+    }
+    .ctrl-btn {
+      appearance: none;
+      -webkit-appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: rgba(208, 194, 174, 0.60);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      padding: 10px 20px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: color 0.22s ease, background 0.22s ease, border-color 0.22s ease, box-shadow 0.22s ease;
+      touch-action: manipulation;
+    }
+    .ctrl-btn:hover { color: rgba(235, 222, 200, 0.92); }
+    .ctrl-btn.active {
+      color: #e9d8bc;
+      background: linear-gradient(180deg, rgba(84, 60, 38, 0.50), rgba(36, 26, 18, 0.68));
+      border-color: rgba(182, 146, 98, 0.56);
+      box-shadow: 0 0 14px rgba(150, 112, 68, 0.22) inset, 0 2px 10px rgba(0, 0, 0, 0.45);
+    }
+
+    #errBox {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+      text-align: center;
+      color: #ccbca4;
+      background: #040405;
+      font-size: 14px;
+      line-height: 1.5;
+      z-index: 99;
+    }
+  </style>
+</head>
+<body>
+  <div class="controls" id="ctrlBar">
+    <button class="ctrl-btn active" id="btnIdle" type="button" aria-pressed="true">Reposar</button>
+    <button class="ctrl-btn" id="btnWalk" type="button" aria-pressed="false">Caminar</button>
+  </div>
+  <div id="errBox"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      function showFatal(msg) {
+        var box = document.getElementById('errBox');
+        if (box) {
+          box.textContent = msg;
+          box.style.display = 'flex';
+        }
+      }
+
+      /* Carga resiliente de Three.js r128 con respaldo automático en 3 CDNs */
+      var THREE_CDNS = [
+        'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js',
+        'https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js',
+        'https://unpkg.com/three@0.128.0/three.min.js'
+      ];
+
+      function loadThree(idx, onReady) {
+        if (window.THREE && window.THREE.WebGLRenderer) {
+          onReady();
+          return;
+        }
+        if (idx >= THREE_CDNS.length) {
+          showFatal('No se pudo cargar Three.js. Revisa la conexión y recarga la página.');
+          return;
+        }
+        var s = document.createElement('script');
+        s.src = THREE_CDNS[idx];
+        s.async = true;
+        s.onload = function () {
+          if (window.THREE && window.THREE.WebGLRenderer) {
+            onReady();
+          } else {
+            loadThree(idx + 1, onReady);
+          }
+        };
+        s.onerror = function () { loadThree(idx + 1, onReady); };
+        document.head.appendChild(s);
+      }
+
+      /* ============================================================
+         1. UTILIDADES MATEMÁTICAS, RUIDO SEEDED Y GEOMETRÍA SEGURA
+         ============================================================ */
+      function clamp(x, lo, hi) { return x < lo ? lo : (x > hi ? hi : x); }
+      function lerp(a, b, t) { return a + (b - a) * t; }
+      function safePow(x, e) { return Math.pow(Math.max(0.0, x), e); }
+
+      function smoothstep(e0, e1, x) {
+        if (e0 === e1) return x < e0 ? 0.0 : 1.0;
+        if (e0 < e1) {
+          var t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+          return t * t * (3.0 - 2.0 * t);
+        }
+        var tr = clamp((x - e1) / (e0 - e1), 0.0, 1.0);
+        return 1.0 - tr * tr * (3.0 - 2.0 * tr);
+      }
+
+      function mulberry32(seed) {
+        var a = seed >>> 0;
+        return function () {
+          a |= 0;
+          a = (a + 0x6D2B79F5) | 0;
+          var t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      function hash2i(ix, iy, seed) {
+        var n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed | 0, 1442695041);
+        n = (n ^ (n >>> 13)) | 0;
+        n = Math.imul(n, 1274126177);
+        return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+      }
+
+      function valueNoiseTile(u, v, period, seed) {
+        var x = u * period;
+        var y = v * period;
+        var ix = Math.floor(x);
+        var iy = Math.floor(y);
+        var fx = x - ix;
+        var fy = y - iy;
+        var sx = fx * fx * (3.0 - 2.0 * fx);
+        var sy = fy * fy * (3.0 - 2.0 * fy);
+        var x0 = ((ix % period) + period) % period;
+        var x1 = (x0 + 1) % period;
+        var y0 = ((iy % period) + period) % period;
+        var y1 = (y0 + 1) % period;
+        var a = hash2i(x0, y0, seed);
+        var b = hash2i(x1, y0, seed);
+        var c = hash2i(x0, y1, seed);
+        var d = hash2i(x1, y1, seed);
+        return lerp(lerp(a, b, sx), lerp(c, d, sx), sy);
+      }
+
+      function fbmTile(u, v, basePeriod, octaves, seed) {
+        var sum = 0.0;
+        var amp = 0.5;
+        var norm = 0.0;
+        var per = basePeriod;
+        for (var i = 0; i < octaves; i++) {
+          sum += valueNoiseTile(u, v, per, seed + i * 97) * amp;
+          norm += amp;
+          amp *= 0.5;
+          per *= 2;
+        }
+        return sum / (norm || 1.0);
+      }
+
+      function heightToNormalCanvas(heights, w, h, strength, tileable) {
+        var canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        var ctx = canvas.getContext('2d');
+        var img = ctx.createImageData(w, h);
+        var d = img.data;
+        for (var y = 0; y < h; y++) {
+          var ym = tileable ? (y - 1 + h) % h : Math.max(0, y - 1);
+          var yp = tileable ? (y + 1) % h : Math.min(h - 1, y + 1);
+          for (var x = 0; x < w; x++) {
+            var xm = tileable ? (x - 1 + w) % w : Math.max(0, x - 1);
+            var xp = tileable ? (x + 1) % w : Math.min(w - 1, x + 1);
+            var tl = heights[ym * w + xm];
+            var t = heights[ym * w + x];
+            var tr = heights[ym * w + xp];
+            var l = heights[y * w + xm];
+            var r = heights[y * w + xp];
+            var bl = heights[yp * w + xm];
+            var b = heights[yp * w + x];
+            var br = heights[yp * w + xp];
+            var dx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
+            var dy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
+            var nx = -dx * strength;
+            var ny = dy * strength;
+            var nz = 1.0;
+            var inv = 1.0 / (Math.hypot(nx, ny, nz) || 1.0);
+            var idx = (y * w + x) * 4;
+            d[idx] = clamp((nx * inv * 0.5 + 0.5) * 255, 0, 255) | 0;
+            d[idx + 1] = clamp((ny * inv * 0.5 + 0.5) * 255, 0, 255) | 0;
+            d[idx + 2] = clamp((nz * inv * 0.5 + 0.5) * 255, 0, 255) | 0;
+            d[idx + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        return canvas;
+      }
+
+      function makeTex(canvas, isColor, repeatX, repeatY, clampEdge) {
+        var tex = new THREE.CanvasTexture(canvas);
+        if (clampEdge) {
+          tex.wrapS = THREE.ClampToEdgeWrapping;
+          tex.wrapT = THREE.ClampToEdgeWrapping;
+        } else {
+          tex.wrapS = THREE.RepeatWrapping;
+          tex.wrapT = THREE.RepeatWrapping;
+        }
+        tex.repeat.set(repeatX || 1, repeatY || 1);
+        tex.anisotropy = 4;
+        if (isColor) tex.encoding = THREE.sRGBEncoding;
+        tex.needsUpdate = true;
+        return tex;
+      }
+
+      function weldSeamNormals(geo, uSegs, vSegs) {
+        var nAttr = geo.attributes.normal;
+        var arr = nAttr.array;
+        var stride = uSegs + 1;
+        for (var v = 0; v <= vSegs; v++) {
+          var i0 = (v * stride) * 3;
+          var i1 = (v * stride + uSegs) * 3;
+          var nx = arr[i0] + arr[i1];
+          var ny = arr[i0 + 1] + arr[i1 + 1];
+          var nz = arr[i0 + 2] + arr[i1 + 2];
+          var inv = 1.0 / (Math.hypot(nx, ny, nz) || 1.0);
+          nx *= inv; ny *= inv; nz *= inv;
+          arr[i0] = nx; arr[i0 + 1] = ny; arr[i0 + 2] = nz;
+          arr[i1] = nx; arr[i1 + 1] = ny; arr[i1 + 2] = nz;
+        }
+        nAttr.needsUpdate = true;
+      }
+
+      function flipGeoIndices(geo) {
+        var idx = geo.index.array;
+        for (var i = 0; i < idx.length; i += 3) {
+          var tmp = idx[i + 1];
+          idx[i + 1] = idx[i + 2];
+          idx[i + 2] = tmp;
+        }
+        geo.index.needsUpdate = true;
+      }
+
+      /* Garantiza que las caras de una malla tubular apunten radialmente hacia afuera o adentro */
+      function ensureOutwardRadial(geo, wantOutward, cx, cz) {
+        geo.computeVertexNormals();
+        var pos = geo.attributes.position.array;
+        var norm = geo.attributes.normal.array;
+        var sum = 0.0;
+        var count = geo.attributes.position.count;
+        for (var i = 0; i < count; i++) {
+          var i3 = i * 3;
+          var rx = pos[i3] - (cx || 0);
+          var rz = pos[i3 + 2] - (cz || 0);
+          sum += norm[i3] * rx + norm[i3 + 2] * rz;
+        }
+        var isOutward = sum >= 0.0;
+        if (isOutward !== wantOutward) {
+          flipGeoIndices(geo);
+          geo.computeVertexNormals();
+        }
+      }
+
+      function fillVertexColor(geo, r, g, b) {
+        var count = geo.attributes.position.count;
+        var arr = new Float32Array(count * 3);
+        for (var i = 0; i < count; i++) {
+          arr[i * 3] = r;
+          arr[i * 3 + 1] = g;
+          arr[i * 3 + 2] = b;
+        }
+        geo.setAttribute('color', new THREE.BufferAttribute(arr, 3));
+        return geo;
+      }
+
+      /* Une múltiples BufferGeometry indexadas o no indexadas manteniendo atributos compatibles */
+      function mergeIndexedGeos(list) {
+        var totalVerts = 0;
+        var totalIdx = 0;
+        var hasColors = true;
+        var hasUV = true;
+        for (var i = 0; i < list.length; i++) {
+          var g = list[i];
+          totalVerts += g.attributes.position.count;
+          totalIdx += g.index ? g.index.count : g.attributes.position.count;
+          if (!g.attributes.color) hasColors = false;
+          if (!g.attributes.uv) hasUV = false;
+        }
+        var pos = new Float32Array(totalVerts * 3);
+        var norm = new Float32Array(totalVerts * 3);
+        var col = hasColors ? new Float32Array(totalVerts * 3) : null;
+        var uv = hasUV ? new Float32Array(totalVerts * 2) : null;
+        var idx = new Uint32Array(totalIdx);
+        var vOff = 0;
+        var iOff = 0;
+        for (var j = 0; j < list.length; j++) {
+          var gg = list[j];
+          if (!gg.attributes.normal) gg.computeVertexNormals();
+          var vc = gg.attributes.position.count;
+          pos.set(gg.attributes.position.array, vOff * 3);
+          norm.set(gg.attributes.normal.array, vOff * 3);
+          if (hasColors) col.set(gg.attributes.color.array, vOff * 3);
+          if (hasUV) uv.set(gg.attributes.uv.array, vOff * 2);
+          if (gg.index) {
+            var srcIdx = gg.index.array;
+            for (var k = 0; k < srcIdx.length; k++) {
+              idx[iOff + k] = srcIdx[k] + vOff;
+            }
+            iOff += srcIdx.length;
+          } else {
+            for (var m = 0; m < vc; m++) {
+              idx[iOff + m] = vOff + m;
+            }
+            iOff += vc;
+          }
+          vOff += vc;
+          gg.dispose();
+        }
+        var out = new THREE.BufferGeometry();
+        out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        out.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+        if (hasColors) out.setAttribute('color', new THREE.BufferAttribute(col, 3));
+        if (hasUV) out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+        out.setIndex(new THREE.BufferAttribute(idx, 1));
+        return out;
+      }
+
+      /* Constructor genérico de rejillas paramétricas uSegs x vSegs */
+      function buildGridGeo(uSegs, vSegs, evalFn, options) {
+        var opts = options || {};
+        var count = (uSegs + 1) * (vSegs + 1);
+        var pos = new Float32Array(count * 3);
+        var uvs = new Float32Array(count * 2);
+        var col = new Float32Array(count * 3);
+        var outPt = { x: 0, y: 0, z: 0, u: 0, v: 0, r: 1, g: 1, b: 1 };
+        var k = 0;
+        for (var vi = 0; vi <= vSegs; vi++) {
+          var v = vi / vSegs;
+          for (var ui = 0; ui <= uSegs; ui++) {
+            var u = ui / uSegs;
+            outPt.u = u * (opts.uScale || 1.0);
+            outPt.v = v * (opts.vScale || 1.0);
+            outPt.r = 1; outPt.g = 1; outPt.b = 1;
+            evalFn(u, v, outPt);
+            pos[k * 3] = outPt.x;
+            pos[k * 3 + 1] = outPt.y;
+            pos[k * 3 + 2] = outPt.z;
+            uvs[k * 2] = outPt.u;
+            uvs[k * 2 + 1] = outPt.v;
+            col[k * 3] = outPt.r;
+            col[k * 3 + 1] = outPt.g;
+            col[k * 3 + 2] = outPt.b;
+            k++;
+          }
+        }
+        var indices = [];
+        var stride = uSegs + 1;
+        for (var vj = 0; vj < vSegs; vj++) {
+          for (var uj = 0; uj < uSegs; uj++) {
+            var a = vj * stride + uj;
+            var b = a + 1;
+            var c = a + stride + 1;
+            var d = a + stride;
+            indices.push(a, b, c, a, c, d);
+          }
+        }
+        var geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+        geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+        geo.setIndex(indices);
+        geo.computeVertexNormals();
+        if (opts.autoRadial !== undefined) {
+          ensureOutwardRadial(geo, opts.autoRadial, opts.cx || 0, opts.cz || 0);
+        }
+        if (opts.weldSeam) {
+          weldSeamNormals(geo, uSegs, vSegs);
+        }
+        return geo;
+      }
+
+      /* ============================================================
+         2. TEXTURAS PBR PROCEDURALES (LANA, PIEL CELULAR, UÑAS, METALES)
+         ============================================================ */
+      function generateWoolTextures() {
+        var size = 512;
+        var colC = document.createElement('canvas'); colC.width = colC.height = size;
+        var cCtx = colC.getContext('2d'); var cImg = cCtx.createImageData(size, size);
+        var rghC = document.createElement('canvas'); rghC.width = rghC.height = size;
+        var rCtx = rghC.getContext('2d'); var rImg = rCtx.createImageData(size, size);
+        var heights = new Float32Array(size * size);
+
+        for (var y = 0; y < size; y++) {
+          var v = y / size;
+          for (var x = 0; x < size; x++) {
+            var u = x / size;
+            var macro = fbmTile(u, v, 4, 4, 17);
+            var blotch = fbmTile(u, v, 8, 3, 51);
+            var fiber = fbmTile(u * 2.0, v * 0.5, 16, 3, 103);
+            var weave = (Math.sin(u * Math.PI * 164.0 + macro * 1.9) * Math.sin(v * Math.PI * 164.0 + blotch * 1.7)) * 0.065 +
+              (valueNoiseTile(u, v, 128, 211) - 0.5) * 0.14;
+
+            heights[y * size + x] = macro * 0.35 + fiber * 0.35 + 0.3 + weave;
+
+            /* Fieltro de lana oscura carbón-ceniza con suciedad orgánica muy sutil */
+            var dust = smoothstep(0.64, 0.94, blotch) * 9.0;
+            var base = 17.0 + macro * 15.0 + fiber * 8.0 + dust;
+            var i4 = (y * size + x) * 4;
+            cImg.data[i4] = clamp(base * 1.04, 10, 56) | 0;
+            cImg.data[i4 + 1] = clamp(base * 0.96, 9, 50) | 0;
+            cImg.data[i4 + 2] = clamp(base * 0.90, 9, 46) | 0;
+            cImg.data[i4 + 3] = 255;
+
+            var rough = clamp(224.0 + (0.5 - fiber) * 26.0 - dust * 0.5, 204, 250) | 0;
+            rImg.data[i4] = rough; rImg.data[i4 + 1] = rough; rImg.data[i4 + 2] = rough; rImg.data[i4 + 3] = 255;
+          }
+        }
+        cCtx.putImageData(cImg, 0, 0);
+        rCtx.putImageData(rImg, 0, 0);
+        return {
+          map: makeTex(colC, true, 3.0, 3.0),
+          roughnessMap: makeTex(rghC, false, 3.0, 3.0),
+          normalMap: makeTex(heightToNormalCanvas(heights, size, size, 1.35, true), false, 3.0, 3.0)
+        };
+      }
+
+      /* Textura dérmica celular isotrópica (calibrada para evitar brillos blancos bajo claroscuro) */
+      function generateHandSkinTextures() {
+        var size = 512;
+        var colC = document.createElement('canvas'); colC.width = colC.height = size;
+        var cCtx = colC.getContext('2d'); var cImg = cCtx.createImageData(size, size);
+        var rghC = document.createElement('canvas'); rghC.width = rghC.height = size;
+        var rCtx = rghC.getContext('2d'); var rImg = rCtx.createImageData(size, size);
+        var heights = new Float32Array(size * size);
+
+        for (var y = 0; y < size; y++) {
+          var v = y / size;
+          for (var x = 0; x < size; x++) {
+            var u = x / size;
+            var macro = fbmTile(u, v, 4, 4, 307);
+            var mottle = fbmTile(u, v, 10, 3, 409);
+            var pores = valueNoiseTile(u, v, 96, 521);
+            var poresFine = valueNoiseTile(u, v, 160, 617);
+            var warp = (macro - 0.5) * 0.08;
+            var cr1 = Math.abs(Math.sin((u + v * 0.72 + warp) * Math.PI * 36.0));
+            var cr2 = Math.abs(Math.sin((u * 0.68 - v + warp) * Math.PI * 32.0));
+            var mesh = Math.min(cr1, cr2);
+            var vein = safePow(1.0 - Math.abs(fbmTile(u, v, 5, 3, 733) - 0.52) * 5.0, 3.0);
+
+            heights[y * size + x] = 0.5 + (mesh - 0.5) * 0.24 - (1.0 - pores) * 0.14 - (1.0 - poresFine) * 0.09 + (macro - 0.5) * 0.18;
+
+            var dirt = smoothstep(0.62, 0.94, mottle) * 28.0;
+            var flush = smoothstep(0.45, 0.85, macro) * 14.0;
+            var r = 148.0 + flush - dirt * 1.10 - vein * 16.0 + (pores - 0.5) * 9.0;
+            var g = 112.0 + flush * 0.34 - dirt * 1.00 - vein * 5.0 + (pores - 0.5) * 8.0;
+            var b = 96.0 + flush * 0.12 - dirt * 0.86 + vein * 9.0 + (pores - 0.5) * 7.0;
+
+            var i4 = (y * size + x) * 4;
+            cImg.data[i4] = clamp(r, 48, 192) | 0;
+            cImg.data[i4 + 1] = clamp(g, 38, 158) | 0;
+            cImg.data[i4 + 2] = clamp(b, 34, 140) | 0;
+            cImg.data[i4 + 3] = 255;
+
+            var rough = clamp(158.0 + (1.0 - macro) * 32.0 + dirt * 0.80 - mesh * 15.0, 134, 218) | 0;
+            rImg.data[i4] = rough; rImg.data[i4 + 1] = rough; rImg.data[i4 + 2] = rough; rImg.data[i4 + 3] = 255;
+          }
+        }
+        cCtx.putImageData(cImg, 0, 0);
+        rCtx.putImageData(rImg, 0, 0);
+        return {
+          map: makeTex(colC, true, 1.8, 2.2),
+          roughnessMap: makeTex(rghC, false, 1.8, 2.2),
+          normalMap: makeTex(heightToNormalCanvas(heights, size, size, 1.8, true), false, 1.8, 2.2)
+        };
+      }
+
+      function generateNailTextures() {
+        var size = 256;
+        var colC = document.createElement('canvas'); colC.width = colC.height = size;
+        var ctx = colC.getContext('2d'); var img = ctx.createImageData(size, size);
+        var heights = new Float32Array(size * size);
+        for (var y = 0; y < size; y++) {
+          var v = y / size;
+          for (var x = 0; x < size; x++) {
+            var u = x / size;
+            var dx = (u - 0.5) * 2.0;
+            var ridge = valueNoiseTile(u, 0.25, 32, 811) * 0.65 + Math.sin(u * Math.PI * 30.0) * 0.15;
+            var lunula = smoothstep(0.32, 0.08, Math.hypot(dx * 0.9, (v - 0.02) * 1.4));
+            var freeTip = smoothstep(0.68, 0.94, v);
+            var dirt = smoothstep(0.74, 1.0, v) * (0.45 + 0.55 * fbmTile(u, v, 8, 3, 919));
+            heights[y * size + x] = 0.5 + ridge * 0.18 + Math.sin(v * Math.PI) * 0.08;
+            var r = lerp(136, 158, lunula * 0.62) + freeTip * 16 - dirt * 76 + (ridge - 0.5) * 9;
+            var g = lerp(104, 138, lunula * 0.68) + freeTip * 28 - dirt * 68 + (ridge - 0.5) * 7;
+            var b = lerp(94, 128, lunula * 0.68) + freeTip * 24 - dirt * 60 + (ridge - 0.5) * 7;
+            var i4 = (y * size + x) * 4;
+            img.data[i4] = clamp(r, 42, 180) | 0;
+            img.data[i4 + 1] = clamp(g, 34, 162) | 0;
+            img.data[i4 + 2] = clamp(b, 30, 150) | 0;
+            img.data[i4 + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        return {
+          map: makeTex(colC, true, 1, 1, true),
+          normalMap: makeTex(heightToNormalCanvas(heights, size, size, 1.15, false), false, 1, 1, true)
+        };
+      }
+
+      function generateBandageTextures() {
+        var size = 256;
+        var colC = document.createElement('canvas'); colC.width = colC.height = size;
+        var ctx = colC.getContext('2d'); var img = ctx.createImageData(size, size);
+        var heights = new Float32Array(size * size);
+        for (var y = 0; y < size; y++) {
+          var v = y / size;
+          for (var x = 0; x < size; x++) {
+            var u = x / size;
+            var warp = Math.sin(u * Math.PI * 108.0) * 0.5 + 0.5;
+            var weft = Math.sin(v * Math.PI * 92.0) * 0.5 + 0.5;
+            var grime = fbmTile(u, v, 5, 4, 331);
+            var stain = smoothstep(0.58, 0.88, fbmTile(u, v, 3, 3, 449));
+            var edgeDark = Math.max(smoothstep(0.18, 0.0, v), smoothstep(0.82, 1.0, v));
+            heights[y * size + x] = 0.35 + (warp * 0.5 + weft * 0.5) * 0.35 + grime * 0.25;
+            var r = 116 - grime * 44 - stain * 22 - edgeDark * 34 + warp * 6;
+            var g = 98 - grime * 40 - stain * 46 - edgeDark * 32 + warp * 5;
+            var b = 76 - grime * 34 - stain * 42 - edgeDark * 26 + weft * 4;
+            var i4 = (y * size + x) * 4;
+            img.data[i4] = clamp(r, 20, 148) | 0;
+            img.data[i4 + 1] = clamp(g, 16, 128) | 0;
+            img.data[i4 + 2] = clamp(b, 13, 106) | 0;
+            img.data[i4 + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        return {
+          map: makeTex(colC, true, 3.0, 1.0),
+          normalMap: makeTex(heightToNormalCanvas(heights, size, size, 1.85, true), false, 3.0, 1.0)
+        };
+      }
+
+      function generateRopeTextures() {
+        var size = 256;
+        var colC = document.createElement('canvas'); colC.width = colC.height = size;
+        var ctx = colC.getContext('2d'); var img = ctx.createImageData(size, size);
+        var heights = new Float32Array(size * size);
+        for (var y = 0; y < size; y++) {
+          var v = y / size;
+          for (var x = 0; x < size; x++) {
+            var u = x / size;
+            var fib = Math.sin((u * 10.0 + v * 46.0) * Math.PI) * 0.5 + 0.5;
+            var dirt = fbmTile(u, v, 5, 3, 601);
+            heights[y * size + x] = fib * 0.65 + dirt * 0.35;
+            var base = 60 + fib * 30 - dirt * 26;
+            var i4 = (y * size + x) * 4;
+            img.data[i4] = clamp(base * 1.18, 20, 118) | 0;
+            img.data[i4 + 1] = clamp(base * 0.94, 16, 98) | 0;
+            img.data[i4 + 2] = clamp(base * 0.72, 13, 78) | 0;
+            img.data[i4 + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        return {
+          map: makeTex(colC, true, 6.0, 1.0),
+          normalMap: makeTex(heightToNormalCanvas(heights, size, size, 2.2, true), false, 6.0, 1.0)
+        };
+      }
+
+      function generateBoneTextures() {
+        var size = 256;
+        var colC = document.createElement('canvas'); colC.width = colC.height = size;
+        var ctx = colC.getContext('2d'); var img = ctx.createImageData(size, size);
+        var heights = new Float32Array(size * size);
+        for (var y = 0; y < size; y++) {
+          for (var x = 0; x < size; x++) {
+            var u = x / size, v = y / size;
+            var n = fbmTile(u, v, 5, 4, 701);
+            var pit = valueNoiseTile(u, v, 32, 709);
+            heights[y * size + x] = n * 0.7 + pit * 0.3;
+            var base = 118 + n * 44 - (1.0 - pit) * 26;
+            var i4 = (y * size + x) * 4;
+            img.data[i4] = clamp(base * 1.02, 46, 182) | 0;
+            img.data[i4 + 1] = clamp(base * 0.93, 40, 166) | 0;
+            img.data[i4 + 2] = clamp(base * 0.76, 32, 134) | 0;
+            img.data[i4 + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        return {
+          map: makeTex(colC, true, 1, 1),
+          normalMap: makeTex(heightToNormalCanvas(heights, size, size, 1.5, true), false, 1, 1)
+        };
+      }
+
+      function generateIronTextures() {
+        var size = 256;
+        var colC = document.createElement('canvas'); colC.width = colC.height = size;
+        var ctx = colC.getContext('2d'); var img = ctx.createImageData(size, size);
+        var heights = new Float32Array(size * size);
+        for (var y = 0; y < size; y++) {
+          for (var x = 0; x < size; x++) {
+            var u = x / size, v = y / size;
+            var n = fbmTile(u, v, 6, 4, 809);
+            var rust = smoothstep(0.56, 0.85, fbmTile(u, v, 4, 3, 821));
+            heights[y * size + x] = n * 0.75 + rust * 0.25;
+            var i4 = (y * size + x) * 4;
+            img.data[i4] = clamp(34 + n * 24 + rust * 46, 16, 112) | 0;
+            img.data[i4 + 1] = clamp(34 + n * 22 + rust * 18, 16, 82) | 0;
+            img.data[i4 + 2] = clamp(38 + n * 22 + rust * 8, 18, 70) | 0;
+            img.data[i4 + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        return {
+          map: makeTex(colC, true, 1.5, 1.5),
+          normalMap: makeTex(heightToNormalCanvas(heights, size, size, 1.8, true), false, 1.5, 1.5)
+        };
+      }
+
+      function generateLeatherTextures() {
+        var size = 256;
+        var colC = document.createElement('canvas'); colC.width = colC.height = size;
+        var ctx = colC.getContext('2d'); var img = ctx.createImageData(size, size);
+        var heights = new Float32Array(size * size);
+        for (var y = 0; y < size; y++) {
+          for (var x = 0; x < size; x++) {
+            var u = x / size, v = y / size;
+            var n = fbmTile(u, v, 8, 4, 907);
+            var grain = valueNoiseTile(u, v, 48, 911);
+            heights[y * size + x] = n * 0.6 + grain * 0.4;
+            var b = 20 + n * 16 + grain * 6;
+            var i4 = (y * size + x) * 4;
+            img.data[i4] = clamp(b * 1.15, 10, 52) | 0;
+            img.data[i4 + 1] = clamp(b * 0.90, 9, 44) | 0;
+            img.data[i4 + 2] = clamp(b * 0.78, 8, 38) | 0;
+            img.data[i4 + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        return {
+          map: makeTex(colC, true, 2, 2),
+          normalMap: makeTex(heightToNormalCanvas(heights, size, size, 1.6, true), false, 2, 2)
+        };
+      }
+
+      function generateParchmentTextures() {
+        var size = 256;
+        var colC = document.createElement('canvas'); colC.width = colC.height = size;
+        var ctx = colC.getContext('2d');
+        var grad = ctx.createRadialGradient(128, 128, 20, 128, 128, 175);
+        grad.addColorStop(0, '#80684b');
+        grad.addColorStop(0.7, '#5c4732');
+        grad.addColorStop(1, '#2f2217');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, size, size);
+        ctx.strokeStyle = 'rgba(22, 14, 9, 0.78)';
+        ctx.lineWidth = 2;
+        for (var r = 0; r < 9; r++) {
+          ctx.beginPath();
+          var py = 36 + r * 21;
+          ctx.moveTo(28, py);
+          for (var px = 38; px < 224; px += 14) {
+            ctx.lineTo(px, py + Math.sin(px * 0.14 + r * 1.7) * 4.5);
+          }
+          ctx.stroke();
+        }
+        ctx.strokeStyle = 'rgba(78, 14, 14, 0.50)';
+        ctx.beginPath(); ctx.arc(128, 130, 38, 0, Math.PI * 2); ctx.stroke();
+        return { map: makeTex(colC, true, 1, 1, true) };
+      }
+
+      /* Emblema circular 1:1 PBR (pentagrama invertido bordado en bronce envejecido y sangre seca) */
+      function generateSigilTextures() {
+        var size = 512;
+        var colC = document.createElement('canvas'); colC.width = colC.height = size;
+        var cCtx = colC.getContext('2d');
+        var hC = document.createElement('canvas'); hC.width = hC.height = size;
+        var hCtx = hC.getContext('2d');
+        hCtx.fillStyle = '#000'; hCtx.fillRect(0, 0, size, size);
+        var rghC = document.createElement('canvas'); rghC.width = rghC.height = size;
+        var rCtx = rghC.getContext('2d');
+        rCtx.fillStyle = '#e6e6e6'; rCtx.fillRect(0, 0, size, size);
+
+        var cx = size * 0.5, cy = size * 0.5, R = size * 0.39;
+        var soot = cCtx.createRadialGradient(cx, cy, R * 0.12, cx, cy, size * 0.49);
+        soot.addColorStop(0, 'rgba(54, 12, 12, 0.58)');
+        soot.addColorStop(0.55, 'rgba(16, 10, 9, 0.42)');
+        soot.addColorStop(0.85, 'rgba(6, 5, 5, 0.22)');
+        soot.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        cCtx.fillStyle = soot; cCtx.fillRect(0, 0, size, size);
+
+        function strokeEmbroidered(pathFn, color, width, dash, hVal, rVal) {
+          cCtx.save(); cCtx.strokeStyle = color; cCtx.lineWidth = width;
+          cCtx.lineCap = 'round'; cCtx.lineJoin = 'round';
+          if (dash) cCtx.setLineDash(dash);
+          cCtx.beginPath(); pathFn(cCtx); cCtx.stroke(); cCtx.restore();
+
+          hCtx.save(); hCtx.strokeStyle = hVal || '#d0d0d0'; hCtx.lineWidth = width + 1.5;
+          hCtx.lineCap = 'round'; if (dash) hCtx.setLineDash(dash);
+          hCtx.beginPath(); pathFn(hCtx); hCtx.stroke(); hCtx.restore();
+
+          rCtx.save(); rCtx.strokeStyle = rVal || '#6e6e6e'; rCtx.lineWidth = width + 1.5;
+          if (dash) rCtx.setLineDash(dash);
+          rCtx.beginPath(); pathFn(rCtx); rCtx.stroke(); rCtx.restore();
+        }
+
+        strokeEmbroidered(function (g) { g.arc(cx, cy, R, 0, Math.PI * 2); }, 'rgba(138, 108, 68, 0.94)', 7.0, [9, 3], '#f0f0f0', '#646464');
+        strokeEmbroidered(function (g) { g.arc(cx, cy, R * 0.87, 0, Math.PI * 2); }, 'rgba(104, 80, 50, 0.86)', 4.5, [6, 3], '#c8c8c8', '#787878');
+        strokeEmbroidered(function (g) { g.arc(cx, cy, R * 0.935, 0, Math.PI * 2); }, 'rgba(72, 20, 16, 0.56)', 16.0, null, '#404040', '#b8b8b8');
+
+        for (var i = 0; i < 15; i++) {
+          (function (ang, idx) {
+            var rm = R * 0.935;
+            strokeEmbroidered(function (g) {
+              g.save();
+              g.translate(cx + Math.cos(ang) * rm, cy + Math.sin(ang) * rm);
+              g.rotate(ang + Math.PI * 0.5);
+              g.moveTo(0, -8); g.lineTo(0, 8);
+              if (idx % 3 === 0) { g.moveTo(-4, -3); g.lineTo(4, 3); }
+              else if (idx % 3 === 1) { g.moveTo(-4, 0); g.lineTo(4, -5); }
+              else { g.moveTo(0, -5); g.lineTo(4, 2); g.lineTo(-4, 2); }
+              g.restore();
+            }, 'rgba(148, 118, 76, 0.85)', 2.6, null, '#b0b0b0', '#707070');
+          })((i / 15) * Math.PI * 2, i);
+        }
+
+        var starPts = [];
+        for (var k = 0; k < 5; k++) {
+          var angS = Math.PI * 0.5 + (k * 2.0 * Math.PI) / 5.0;
+          starPts.push([cx + Math.cos(angS) * R * 0.85, cy + Math.sin(angS) * R * 0.85]);
+        }
+        var order = [0, 2, 4, 1, 3, 0];
+        strokeEmbroidered(function (g) {
+          g.moveTo(starPts[order[0]][0], starPts[order[0]][1]);
+          for (var p = 1; p < order.length; p++) g.lineTo(starPts[order[p]][0], starPts[order[p]][1]);
+        }, 'rgba(158, 124, 78, 0.96)', 6.8, [8, 2.2], '#ffffff', '#585858');
+
+        strokeEmbroidered(function (g) {
+          g.moveTo(starPts[order[0]][0], starPts[order[0]][1]);
+          for (var p = 1; p < order.length; p++) g.lineTo(starPts[order[p]][0], starPts[order[p]][1]);
+        }, 'rgba(84, 22, 18, 0.80)', 2.2, null, '#808080', '#888888');
+
+        strokeEmbroidered(function (g) {
+          g.moveTo(cx, cy - R * 1.10); g.lineTo(cx, cy + R * 1.16);
+          g.moveTo(cx - R * 0.16, cy + R * 0.94); g.lineTo(cx + R * 0.16, cy + R * 0.94);
+          g.moveTo(cx - R * 0.10, cy - R * 0.94); g.lineTo(cx + R * 0.10, cy - R * 0.94);
+        }, 'rgba(128, 100, 62, 0.90)', 4.2, [7, 2.5], '#e0e0e0', '#606060');
+
+        strokeEmbroidered(function (g) {
+          g.moveTo(cx, cy - 22); g.lineTo(cx + 30, cy); g.lineTo(cx, cy + 22); g.lineTo(cx - 30, cy); g.closePath();
+        }, 'rgba(164, 130, 82, 0.95)', 4.2, null, '#ffffff', '#505050');
+        cCtx.fillStyle = 'rgba(66, 14, 14, 0.92)';
+        cCtx.beginPath(); cCtx.moveTo(cx, cy - 17); cCtx.lineTo(cx + 23, cy); cCtx.lineTo(cx, cy + 17); cCtx.lineTo(cx - 23, cy); cCtx.closePath(); cCtx.fill();
+        cCtx.fillStyle = 'rgba(14, 5, 5, 0.96)';
+        cCtx.beginPath(); cCtx.ellipse(cx, cy, 4.2, 14, 0, 0, Math.PI * 2); cCtx.fill();
+
+        var rng = mulberry32(4242);
+        cCtx.globalCompositeOperation = 'destination-out';
+        for (var d = 0; d < 120; d++) {
+          var rx = cx + (rng() - 0.5) * size * 0.82;
+          var ry = cy + (rng() - 0.5) * size * 0.82;
+          cCtx.fillStyle = 'rgba(0,0,0,' + (0.08 + rng() * 0.22).toFixed(3) + ')';
+          cCtx.beginPath(); cCtx.arc(rx, ry, 2 + rng() * 5.5, 0, Math.PI * 2); cCtx.fill();
+        }
+        cCtx.globalCompositeOperation = 'source-over';
+
+        var hData = hCtx.getImageData(0, 0, size, size).data;
+        var heights = new Float32Array(size * size);
+        for (var j = 0; j < size * size; j++) heights[j] = hData[j * 4] / 255.0;
+        return {
+          map: makeTex(colC, true, 1, 1, true),
+          normalMap: makeTex(heightToNormalCanvas(heights, size, size, 2.1, false), false, 1, 1, true),
+          roughnessMap: makeTex(rghC, false, 1, 1, true)
+        };
+      }
+
+      function generateScapularTrimTextures() {
+        var w = 128, h = 512;
+        var colC = document.createElement('canvas'); colC.width = w; colC.height = h;
+        var ctx = colC.getContext('2d');
+        ctx.clearRect(0, 0, w, h);
+        var lineL = 16, lineR = w - 16;
+        ctx.strokeStyle = 'rgba(92, 72, 48, 0.72)'; ctx.lineWidth = 2.2; ctx.setLineDash([7, 4]);
+        ctx.beginPath(); ctx.moveTo(lineL, 0); ctx.lineTo(lineL, h); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(lineR, 0); ctx.lineTo(lineR, h); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.strokeStyle = 'rgba(58, 18, 14, 0.44)'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(lineL + 6, 0); ctx.lineTo(lineL + 6, h); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(lineR - 6, 0); ctx.lineTo(lineR - 6, h); ctx.stroke();
+        ctx.strokeStyle = 'rgba(78, 62, 42, 0.58)'; ctx.lineWidth = 1.3;
+        for (var y = 14; y < h; y += 34) {
+          ctx.beginPath();
+          ctx.moveTo(lineL, y); ctx.lineTo(lineL - 6, y + 6);
+          ctx.moveTo(lineR, y + 16); ctx.lineTo(lineR + 6, y + 22);
+          ctx.stroke();
+        }
+        return { map: makeTex(colC, true, 1, 2.5, false) };
+      }
+
+      function generateHemTrimTextures() {
+        var w = 512, h = 128;
+        var colC = document.createElement('canvas'); colC.width = w; colC.height = h;
+        var ctx = colC.getContext('2d');
+        ctx.clearRect(0, 0, w, h);
+        var mud = ctx.createLinearGradient(0, h, 0, 0);
+        mud.addColorStop(0, 'rgba(26, 20, 15, 0.88)');
+        mud.addColorStop(0.35, 'rgba(18, 14, 10, 0.44)');
+        mud.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = mud; ctx.fillRect(0, 0, w, h);
+        var reps = 8, step = w / reps;
+        ctx.lineWidth = 2.0;
+        for (var i = 0; i < reps; i++) {
+          var sx = i * step, mx = sx + step * 0.5;
+          ctx.strokeStyle = 'rgba(104, 82, 54, 0.56)';
+          ctx.beginPath();
+          ctx.moveTo(sx, h - 18);
+          ctx.quadraticCurveTo(sx + step * 0.25, h - 56, mx, h - 72);
+          ctx.quadraticCurveTo(sx + step * 0.75, h - 56, sx + step, h - 18);
+          ctx.stroke();
+          ctx.strokeStyle = 'rgba(94, 72, 48, 0.52)';
+          ctx.beginPath();
+          ctx.moveTo(mx, h - 62); ctx.lineTo(mx, h - 26);
+          ctx.moveTo(mx - 8, h - 38); ctx.lineTo(mx + 8, h - 38);
+          ctx.stroke();
+        }
+        ctx.strokeStyle = 'rgba(80, 62, 42, 0.50)';
+        ctx.beginPath(); ctx.moveTo(0, h - 12); ctx.lineTo(w, h - 12); ctx.stroke();
+        return { map: makeTex(colC, true, 4.0, 1.0, false) };
+      }
+
+      /* ============================================================
+         3. MATERIALES PBR Y SHADERS GLSL ES 1.00 (SEGUROS EN MÓVIL)
+         ============================================================ */
+      function createClothMaterial(woolTex, tintHex, roughVal, fuzzStrength, fuzzTintHex) {
+        var mat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(tintHex),
+          map: woolTex.map,
+          normalMap: woolTex.normalMap,
+          normalScale: new THREE.Vector2(0.75, 0.75),
+          roughnessMap: woolTex.roughnessMap,
+          roughness: roughVal,
+          metalness: 0.02,
+          vertexColors: true,
+          side: THREE.FrontSide
+        });
+        var fColor = new THREE.Color(fuzzTintHex || 0x3b332d);
+        mat.customProgramCacheKey = function () { return 'monk-wool-fuzz-v2-' + tintHex; };
+        mat.onBeforeCompile = function (shader) {
+          shader.uniforms.uFuzzColor = { value: fColor };
+          shader.uniforms.uFuzzStr = { value: fuzzStrength };
+          shader.fragmentShader =
+            'uniform vec3 uFuzzColor;\nuniform float uFuzzStr;\n' + shader.fragmentShader;
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <lights_fragment_end>',
+            '#include <lights_fragment_end>\n' +
+            'vec3 fv = normalize(vViewPosition);\n' +
+            'float fRim = pow(max(1.0 - max(dot(normal, fv), 0.0), 0.0001), 3.6);\n' +
+            'float fLit = clamp(dot(reflectedLight.directDiffuse + reflectedLight.indirectDiffuse, vec3(0.333)) * 2.2, 0.0, 1.0);\n' +
+            'reflectedLight.indirectDiffuse += uFuzzColor * fRim * uFuzzStr * fLit;\n'
+          );
+        };
+        return mat;
+      }
+
+      function createSkinMaterial(skinTex) {
+        var mat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: skinTex.map,
+          normalMap: skinTex.normalMap,
+          normalScale: new THREE.Vector2(0.95, 0.95),
+          roughnessMap: skinTex.roughnessMap,
+          roughness: 0.76,
+          metalness: 0.0,
+          vertexColors: true,
+          side: THREE.FrontSide
+        });
+        mat.customProgramCacheKey = function () { return 'monk-skin-sss-v2'; };
+        mat.onBeforeCompile = function (shader) {
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <lights_fragment_end>',
+            '#include <lights_fragment_end>\n' +
+            'vec3 sv = normalize(vViewPosition);\n' +
+            'float sFres = pow(max(1.0 - max(dot(normal, sv), 0.0), 0.0001), 2.4);\n' +
+            'vec3 sssTint = vec3(0.84, 0.22, 0.13);\n' +
+            'float sWrap = 0.0;\n' +
+            '#if ( NUM_DIR_LIGHTS > 0 )\n' +
+            '  float nl0 = dot(normal, directionalLights[0].direction);\n' +
+            '  float w0 = clamp((nl0 + 0.50) / 1.50, 0.0, 1.0) - max(nl0, 0.0);\n' +
+            '  float back0 = pow(max(dot(sv, -directionalLights[0].direction), 0.0001), 3.0) * 0.38;\n' +
+            '  sWrap += (w0 * 0.24 + back0 * sFres) * 0.48;\n' +
+            '#endif\n' +
+            '#if ( NUM_DIR_LIGHTS > 1 )\n' +
+            '  float nl1 = dot(normal, directionalLights[1].direction);\n' +
+            '  float w1 = clamp((nl1 + 0.50) / 1.50, 0.0, 1.0) - max(nl1, 0.0);\n' +
+            '  float back1 = pow(max(dot(sv, -directionalLights[1].direction), 0.0001), 3.0) * 0.30;\n' +
+            '  sWrap += (w1 * 0.16 + back1 * sFres) * 0.30;\n' +
+            '#endif\n' +
+            'reflectedLight.directDiffuse += diffuseColor.rgb * sssTint * sWrap;\n'
+          );
+        };
+        return mat;
+      }
+
+      /* Entorno procedural de softboxes de estudio + negative fill */
+      function buildStudioEnvironment(renderer) {
+        try {
+          if (!THREE.PMREMGenerator) return null;
+          var pmrem = new THREE.PMREMGenerator(renderer);
+          pmrem.compileEquirectangularShader();
+          var envScene = new THREE.Scene();
+          envScene.background = new THREE.Color(0x020203);
+          function addBox(w, h, x, y, z, color, intensity) {
+            var mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(intensity), side: THREE.DoubleSide });
+            var m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+            m.position.set(x, y, z);
+            m.lookAt(0, 1.0, 0);
+            envScene.add(m);
+          }
+          addBox(4.0, 6.0, 4.5, 4.2, 4.5, 0xffe4c4, 1.9);
+          addBox(1.8, 7.0, -5.0, 2.8, -4.5, 0x8cb2e8, 2.6);
+          addBox(2.2, 5.0, 4.2, 1.8, -4.8, 0xd89c6a, 1.5);
+          addBox(5.0, 5.0, 0.0, 6.5, 0.0, 0x525c6e, 0.72);
+          var rt = pmrem.fromScene(envScene, 0.04);
+          pmrem.dispose();
+          return rt.texture;
+        } catch (e) {
+          return null;
+        }
+      }
+
+      /* ============================================================
+         4. GEOMETRÍA PARAMÉTRICA COMPARTIDA DEL HÁBITO Y ACCESORIOS
+         ============================================================ */
+      var BELT_Y = 1.032;
+
+      function evalRobePoint(theta, y, out) {
+        var rBaseX, rBaseZ;
+        if (y >= 1.36) {
+          var tN = smoothstep(1.36, 1.440, y);
+          rBaseX = lerp(0.168, 0.092, tN);
+          rBaseZ = lerp(0.118, 0.088, tN);
+        } else if (y >= 1.03) {
+          var tT = smoothstep(1.03, 1.36, y);
+          rBaseX = lerp(0.140, 0.198, safePow(tT, 0.72));
+          rBaseZ = lerp(0.112, 0.128, safePow(tT, 0.78));
+          if (y > 1.30) {
+            var shT = smoothstep(1.30, 1.36, y);
+            rBaseX = lerp(rBaseX, 0.168, shT);
+            rBaseZ = lerp(rBaseZ, 0.118, shT);
+          }
+        } else {
+          var tS = smoothstep(1.03, 0.04, y);
+          rBaseX = lerp(0.140, 0.352, safePow(tS, 0.82));
+          rBaseZ = lerp(0.112, 0.315, safePow(tS, 0.86));
+        }
+
+        var beltEnv = Math.exp(-Math.pow((y - BELT_Y) / 0.040, 2.0));
+        var pinch = 1.0 - 0.085 * beltEnv;
+        var chestEnv = Math.exp(-Math.pow((y - 1.25) / 0.12, 2.0));
+        rBaseZ += chestEnv * Math.max(0.0, Math.cos(theta)) * 0.014;
+
+        var hemAmp = safePow(smoothstep(1.02, 0.04, y), 0.78);
+        var waistGather = Math.exp(-Math.pow((y - BELT_Y) / 0.14, 2.0)) * 0.008;
+        var folds = (
+          Math.sin(theta * 6.0 + 0.35) * 0.016 +
+          Math.sin(theta * 11.0 - 0.8 + y * 2.2) * 0.010 +
+          Math.cos(theta * 4.0 + 0.9) * 0.012 +
+          Math.sin(theta * 17.0 + y * 4.0) * 0.004
+        ) * hemAmp + Math.sin(theta * 14.0) * waistGather;
+
+        var hemJagged = 0.0;
+        if (y < 0.09) {
+          hemJagged = (Math.sin(theta * 9.0) * 0.009 + Math.cos(theta * 5.0 + 1.2) * 0.008) * smoothstep(0.09, 0.04, y);
+        }
+
+        var sx = Math.sin(theta), cz = Math.cos(theta);
+        var sqPow = y > 1.05 ? 0.90 : 0.98;
+        var xDir = Math.sign(sx) * safePow(Math.abs(sx), sqPow);
+        var zDir = Math.sign(cz) * safePow(Math.abs(cz), sqPow);
+
+        out.x = xDir * (rBaseX * pinch + folds);
+        out.y = y + hemJagged;
+        out.z = zDir * (rBaseZ * pinch + folds) + 0.005;
+        return out;
+      }
+
+      /* Superficie exacta compartida entre túnica y escapulares (usada por cinturón y colisión Verlet) */
+      function evalBeltSurfacePoint(theta, y, out) {
+        evalRobePoint(theta, y, out);
+        var aF = Math.abs(Math.atan2(Math.sin(theta), Math.cos(theta)));
+        var aB = Math.abs(Math.atan2(Math.sin(theta - Math.PI), Math.cos(theta - Math.PI)));
+        var scapW = 0.42;
+        var maskF = y < 1.38 && y > 0.10 ? smoothstep(scapW + 0.06, scapW - 0.04, aF) : 0.0;
+        var maskB = y < 1.38 && y > 0.10 ? smoothstep(scapW + 0.06, scapW - 0.04, aB) : 0.0;
+        var off = Math.max(maskF, maskB) * 0.0085;
+        if (off > 0.0) {
+          var rad = Math.hypot(out.x, out.z) || 1.0;
+          out.x += (out.x / rad) * off;
+          out.z += (out.z / rad) * off;
+        }
+        return out;
+      }
+
+      /* Perfil anatómico natural de la esclavina sobre trapecio, deltoides, escápulas y arcos de manga */
+      function evalShoulderCapeSurface(theta, v, out) {
+        var rimWave = (Math.sin(theta * 7.0 + 0.5) * 0.0075 + Math.cos(theta * 4.0 - 0.3) * 0.0058) * smoothstep(0.36, 0.0, v);
+        var sideMask = Math.pow(Math.abs(Math.sin(theta)), 2.2);
+        var sideLift = sideMask * 0.036 * smoothstep(0.55, 0.0, v);
+        var y = lerp(1.150, 1.448, v) + rimWave + sideLift;
+
+        var invV = 1.0 - v;
+        var shoulderSlope = safePow(invV, 0.58);
+        var collarX = 0.114, collarZ = 0.110;
+        var acromionX = Math.exp(-Math.pow((v - 0.58) / 0.24, 2.0)) * 0.025 * Math.pow(Math.abs(Math.sin(theta)), 1.45);
+        var scapulaZ = Math.exp(-Math.pow((v - 0.55) / 0.26, 2.0)) * 0.017 * Math.max(0.0, -Math.cos(theta));
+        var chestZ = Math.exp(-Math.pow((v - 0.52) / 0.28, 2.0)) * 0.013 * Math.max(0.0, Math.cos(theta));
+        var clavicleDip = Math.exp(-Math.pow((v - 0.80) / 0.12, 2.0)) * 0.006 * Math.max(0.0, Math.cos(theta)) * Math.sin(Math.abs(theta) * 2.0);
+        var rX = lerp(collarX, 0.286, shoulderSlope) + acromionX;
+        var rZ = lerp(collarZ, 0.208, safePow(invV, 0.64)) + scapulaZ + chestZ - clavicleDip;
+
+        /* Atenuar pliegues justo bajo el pentagrama para bordado limpio y legible */
+        var backCenterMask = smoothstep(0.0, 0.55, Math.abs(Math.atan2(Math.sin(theta - Math.PI), Math.cos(theta - Math.PI))));
+        var drapeAmp = safePow(invV, 0.82) * lerp(0.28, 1.0, backCenterMask);
+        var fold = (Math.sin(theta * 8.0 + 0.4) * 0.0072 + Math.cos(theta * 5.0 - 0.7) * 0.0058 + Math.sin(theta * 14.0 + 1.1) * 0.0022) * drapeAmp;
+
+        var sx = Math.sin(theta), cz = Math.cos(theta);
+        var xDir = Math.sign(sx) * safePow(Math.abs(sx), 0.86);
+        var zDir = Math.sign(cz) * safePow(Math.abs(cz), 0.86);
+
+        out.x = xDir * (rX + fold);
+        out.y = y;
+        out.z = zDir * (rZ + fold) + 0.006;
+        return out;
+      }
+
+      /* Túnica principal con forro interior sólido y borde grueso inferior cerrado */
+      function createRobeMesh(robeMat) {
+        var group = new THREE.Group();
+        var tmp = { x: 0, y: 0, z: 0 };
+        var uSegs = 72, vSegs = 56;
+
+        var outerGeo = buildGridGeo(uSegs, vSegs, function (u, v, out) {
+          var theta = u * Math.PI * 2.0;
+          var y = lerp(0.048, 1.438, v);
+          evalRobePoint(theta, y, tmp);
+          out.x = tmp.x; out.y = tmp.y; out.z = tmp.z;
+          var hemAO = lerp(0.68, 1.0, smoothstep(0.048, 0.24, y));
+          var beltAO = 1.0 - Math.exp(-Math.pow((y - BELT_Y) / 0.048, 2.0)) * 0.42;
+          var capeAO = 1.0 - smoothstep(1.12, 1.24, y) * 0.48;
+          var foldAO = 0.86 + Math.sin(theta * 6.0 + 0.35) * 0.09 + Math.cos(theta * 4.0 + 0.9) * 0.05;
+          var ao = clamp(hemAO * beltAO * capeAO * foldAO, 0.20, 1.0);
+          out.r = ao; out.g = ao; out.b = ao;
+        }, { uScale: 3.0, vScale: 2.2, autoRadial: true, weldSeam: true });
+
+        var liningMat = new THREE.MeshStandardMaterial({ color: 0x050506, roughness: 0.99, side: THREE.FrontSide });
+        var liningGeo = buildGridGeo(48, 24, function (u, v, out) {
+          var theta = u * Math.PI * 2.0;
+          var y = lerp(0.052, 0.72, v);
+          evalRobePoint(theta, y, tmp);
+          var rad = Math.hypot(tmp.x, tmp.z) || 1.0;
+          out.x = tmp.x - (tmp.x / rad) * 0.008;
+          out.y = tmp.y;
+          out.z = tmp.z - (tmp.z / rad) * 0.008;
+        }, { autoRadial: false, weldSeam: true });
+
+        var rimGeo = buildGridGeo(64, 4, function (u, v, out) {
+          var theta = u * Math.PI * 2.0;
+          evalRobePoint(theta, 0.048, tmp);
+          var rad = Math.hypot(tmp.x, tmp.z) || 1.0;
+          var a = v * Math.PI;
+          var rOff = -0.004 + Math.cos(a) * 0.0045;
+          var yOff = -Math.sin(a) * 0.0042;
+          out.x = tmp.x + (tmp.x / rad) * rOff;
+          out.y = tmp.y + yOff;
+          out.z = tmp.z + (tmp.z / rad) * rOff;
+        }, { weldSeam: true });
+        flipGeoIndices(rimGeo);
+        rimGeo.computeVertexNormals();
+
+        var outerMesh = new THREE.Mesh(outerGeo, robeMat);
+        outerMesh.castShadow = true;
+        outerMesh.receiveShadow = true;
+        var liningMesh = new THREE.Mesh(liningGeo, liningMat);
+        var rimMesh = new THREE.Mesh(rimGeo, liningMat);
+        group.add(outerMesh);
+        group.add(liningMesh);
+        group.add(rimMesh);
+        group.userData = { outerMesh: outerMesh, liningMesh: liningMesh, rimMesh: rimMesh };
+        return group;
+      }
+
+      /* Panel de escapular ceñido sobre túnica (frente o espalda) */
+      function createScapularPanel(centerTheta, mat) {
+        var group = new THREE.Group();
+        var tmp = { x: 0, y: 0, z: 0 };
+        var halfW = 0.36;
+        var geo = buildGridGeo(24, 44, function (u, v, out) {
+          var y = lerp(0.115, 1.36, v);
+          var th = centerTheta + (u - 0.5) * 2.0 * halfW;
+          evalRobePoint(th, y, tmp);
+          var rad = Math.hypot(tmp.x, tmp.z) || 1.0;
+          var edgeBevel = Math.sin(u * Math.PI);
+          var off = 0.003 + safePow(edgeBevel, 0.35) * 0.0065;
+          out.x = tmp.x + (tmp.x / rad) * off;
+          out.y = tmp.y;
+          out.z = tmp.z + (tmp.z / rad) * off;
+          var hemAO = lerp(0.72, 1.0, smoothstep(0.115, 0.25, y));
+          var beltAO = 1.0 - Math.exp(-Math.pow((y - BELT_Y) / 0.044, 2.0)) * 0.44;
+          var capeAO = 1.0 - smoothstep(1.12, 1.24, y) * 0.44;
+          var ao = clamp(hemAO * beltAO * capeAO, 0.22, 1.0);
+          out.r = ao; out.g = ao; out.b = ao;
+        }, { uScale: 0.55, vScale: 2.0, autoRadial: true });
+        var mesh = new THREE.Mesh(geo, mat);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        group.add(mesh);
+        group.userData = { mesh: mesh };
+        return group;
+      }
+
+      /* Esclavina superior + forro interior + borde inferior enrollado sellado */
+      function createShoulderCape(capeMat) {
+        var group = new THREE.Group();
+        var tmp = { x: 0, y: 0, z: 0 };
+        var uSegs = 72, vSegs = 32;
+
+        var outerGeo = buildGridGeo(uSegs, vSegs, function (u, v, out) {
+          var theta = u * Math.PI * 2.0;
+          evalShoulderCapeSurface(theta, v, tmp);
+          out.x = tmp.x; out.y = tmp.y; out.z = tmp.z;
+          var collarAO = 1.0 - smoothstep(0.84, 1.0, v) * 0.38;
+          var hemAO = lerp(0.74, 1.0, smoothstep(0.0, 0.18, v));
+          var foldAO = 0.88 + Math.sin(theta * 8.0 + 0.4) * 0.07 + Math.cos(theta * 5.0 - 0.7) * 0.05;
+          var ao = clamp(collarAO * hemAO * foldAO, 0.24, 1.0);
+          out.r = ao; out.g = ao; out.b = ao;
+        }, { uScale: 2.2, vScale: 0.85, autoRadial: true, weldSeam: true });
+
+        var liningMat = new THREE.MeshStandardMaterial({ color: 0x050506, roughness: 0.99, side: THREE.FrontSide });
+        var lRef = [];
+        var liningGeo = buildGridGeo(60, 16, function (u, v, out) {
+          var theta = u * Math.PI * 2.0;
+          evalShoulderCapeSurface(theta, v, tmp);
+          lRef.push(tmp.x, tmp.y, tmp.z);
+          var rad = Math.hypot(tmp.x, tmp.z) || 1.0;
+          out.x = tmp.x - (tmp.x / rad) * 0.0075;
+          out.y = tmp.y;
+          out.z = tmp.z - (tmp.z / rad) * 0.0075;
+        }, { autoRadial: false, weldSeam: true });
+
+        var lipRef = [];
+        var lipOff = [];
+        var lipGeo = buildGridGeo(72, 4, function (u, v, out) {
+          var theta = u * Math.PI * 2.0;
+          evalShoulderCapeSurface(theta, 0.0, tmp);
+          lipRef.push(tmp.x, tmp.y, tmp.z);
+          var rad = Math.hypot(tmp.x, tmp.z) || 1.0;
+          var a = v * Math.PI;
+          var dr = -0.0038 + Math.cos(a) * 0.0038;
+          var dy = -Math.sin(a) * 0.0035;
+          lipOff.push(dr, dy);
+          out.x = tmp.x + (tmp.x / rad) * dr;
+          out.y = tmp.y + dy;
+          out.z = tmp.z + (tmp.z / rad) * dr;
+        }, { weldSeam: true });
+        flipGeoIndices(lipGeo);
+        lipGeo.computeVertexNormals();
+
+        var outerMesh = new THREE.Mesh(outerGeo, capeMat);
+        outerMesh.castShadow = true;
+        outerMesh.receiveShadow = true;
+        var liningMesh = new THREE.Mesh(liningGeo, liningMat);
+        var lipMesh = new THREE.Mesh(lipGeo, liningMat);
+        group.add(outerMesh);
+        group.add(liningMesh);
+        group.add(lipMesh);
+        group.userData = {
+          outerMesh: outerMesh,
+          liningMesh: liningMesh,
+          lipMesh: lipMesh,
+          uSegs: uSegs,
+          vSegs: vSegs,
+          liningRef: new Float32Array(lRef),
+          lipRef: new Float32Array(lipRef),
+          lipOff: new Float32Array(lipOff)
+        };
+        return group;
+      }
+
+      /* Capucha gótica alta en pico hacia arriba, cuello fluido y rostro siniestro velado con leve sonrisa */
+      function createShroudedMonkHood(hoodMat) {
+        var group = new THREE.Group();
+        var uSegs = 80, vSegs = 68;
+        var geo = buildGridGeo(uSegs, vSegs, function (u, v, out) {
+          var theta = u * Math.PI * 2.0; // 0 = frente (+Z), π = atrás (-Z)
+          var relAng = Math.atan2(Math.sin(theta), Math.cos(theta));
+          var absAng = Math.abs(relAng);
+          var y = lerp(1.385, 1.970, v);
+
+          /* Transición fluida: faldón sobre el cuello -> cráneo -> aguja gótica alta cerrada */
+          var rX, rZ, zCenter;
+          if (v < 0.14) {
+            var tc = smoothstep(0.0, 0.14, v);
+            rX = lerp(0.148, 0.114, tc);
+            rZ = lerp(0.142, 0.128, tc);
+            zCenter = lerp(0.004, 0.000, tc);
+          } else {
+            var tTop = smoothstep(0.14, 1.0, v);
+            var skullRound = Math.sin(clamp(tTop / 0.56, 0.0, 1.0) * Math.PI * 0.5);
+            var spireT = smoothstep(0.28, 1.0, v);
+            var spireCurve = safePow(1.0 - spireT, 0.86);
+            rX = lerp(0.114, 0.120, skullRound * (1.0 - spireT)) * spireCurve;
+            rZ = lerp(0.128, 0.136, skullRound * (1.0 - spireT)) * spireCurve;
+            zCenter = -0.022 * safePow(tTop, 1.55);
+          }
+
+          /* Pliegues verticales suaves que bajan desde la punta y caen sobre el cuello */
+          var foldEnv = Math.sin(smoothstep(0.0, 0.96, v) * Math.PI);
+          var collarFlare = smoothstep(0.18, 0.0, v);
+          var faceSmoothMask = smoothstep(0.0, 0.65, absAng) * 0.72 + 0.28;
+          var folds = (
+            Math.sin(theta * 7.0 + 0.25) * 0.0055 +
+            Math.cos(theta * 11.0 - 0.6) * 0.0032 +
+            Math.sin(theta * 4.0) * 0.0045 * collarFlare
+          ) * foldEnv * lerp(0.22, 1.0, faceSmoothMask);
+
+          var sx = Math.sin(theta), cz = Math.cos(theta);
+          var x = sx * (rX + folds);
+          var z = cz * (rZ + folds) + zCenter;
+
+          /* --- ESCULTURA SINIESTRA VELADA (ROSTRO CUBIERTO POR LA TELA CON LEVE SONRISA) --- */
+          var faceAO = 1.0;
+          if (absAng < 1.15 && y > 1.445 && y < 1.700) {
+            var fx = relAng; // ~ -0.7 .. +0.7
+            var fy = y;
+            var faceEnv = smoothstep(1.12, 0.58, absAng) * smoothstep(1.45, 1.49, fy) * smoothstep(1.69, 1.65, fy);
+
+            /* Ceño fruncido agresivo en V */
+            var browY = 1.618 + Math.abs(fx) * 0.022;
+            var brow = Math.exp(-Math.pow((fy - browY) / 0.015, 2.0)) * Math.exp(-Math.pow(fx / 0.42, 2.0)) * 0.014;
+
+            /* Cuencas oculares hundidas como abismos sombríos */
+            var eyeL = Math.exp(-Math.pow((fx - 0.215) / 0.115, 2.0) - Math.pow((fy - 1.592) / 0.017, 2.0));
+            var eyeR = Math.exp(-Math.pow((fx + 0.215) / 0.115, 2.0) - Math.pow((fy - 1.592) / 0.017, 2.0));
+            var eyeSockets = (eyeL + eyeR) * 0.021;
+
+            /* Nariz aguileña redondeada (cero picos triangulares) */
+            var nBridge = Math.exp(-Math.pow(fx / 0.072, 2.0)) * Math.exp(-Math.pow((fy - 1.578) / 0.030, 2.0)) * 0.017;
+            var nTip = Math.exp(-Math.pow(fx / 0.078, 2.0) - Math.pow((fy - 1.548) / 0.016, 2.0)) * 0.015;
+            var nUnder = Math.exp(-Math.pow(fx / 0.088, 2.0) - Math.pow((fy - 1.534) / 0.010, 2.0)) * 0.008;
+
+            /* Pómulos marcados y mejillas hundidas famélicas */
+            var cheekL = Math.exp(-Math.pow((fx - 0.36) / 0.14, 2.0) - Math.pow((fy - 1.556) / 0.018, 2.0));
+            var cheekR = Math.exp(-Math.pow((fx + 0.36) / 0.14, 2.0) - Math.pow((fy - 1.556) / 0.018, 2.0));
+            var cheekBones = (cheekL + cheekR) * 0.011;
+
+            var hollowL = Math.exp(-Math.pow((fx - 0.34) / 0.15, 2.0) - Math.pow((fy - 1.515) / 0.022, 2.0));
+            var hollowR = Math.exp(-Math.pow((fx + 0.34) / 0.15, 2.0) - Math.pow((fy - 1.515) / 0.022, 2.0));
+            var hollowCheeks = (hollowL + hollowR) * 0.012;
+
+            /* Leve sonrisa asimétrica siniestra bajo la tela (se eleva más hacia la derecha) */
+            var smileCurve = 1.512 + fx * fx * 0.048 + Math.max(0.0, fx) * 0.014;
+            var smileMask = Math.exp(-Math.pow(fx / 0.28, 2.0));
+            var mouthSlit = Math.exp(-Math.pow((fy - smileCurve) / 0.0055, 2.0)) * smileMask * 0.0105;
+            var upperLip = Math.exp(-Math.pow((fy - (smileCurve + 0.009)) / 0.007, 2.0)) * smileMask * 0.0068;
+            var lowerLip = Math.exp(-Math.pow((fy - (smileCurve - 0.009)) / 0.007, 2.0)) * smileMask * 0.0062;
+            var dimpleL = Math.exp(-Math.pow((fx - 0.27) / 0.06, 2.0) - Math.pow((fy - 1.522) / 0.011, 2.0)) * 0.008;
+            var dimpleR = Math.exp(-Math.pow((fx + 0.25) / 0.06, 2.0) - Math.pow((fy - 1.514) / 0.011, 2.0)) * 0.0065;
+            var chin = Math.exp(-Math.pow(fx / 0.14, 2.0) - Math.pow((fy - 1.482) / 0.016, 2.0)) * 0.011;
+
+            var disp = (brow - eyeSockets + nBridge + nTip - nUnder + cheekBones - hollowCheeks + upperLip + lowerLip - mouthSlit - dimpleL - dimpleR + chin) * faceEnv;
+            z += disp;
+            x += sx * disp * 0.22;
+
+            faceAO = clamp(
+              1.0 - (eyeL + eyeR) * 0.78 - nUnder * 32.0 - mouthSlit * 58.0 - (dimpleL + dimpleR) * 28.0 - (hollowL + hollowR) * 0.24,
+              0.10, 1.0
+            );
+          }
+
+          /* Vértice superior sellado herméticamente */
+          if (v >= 0.999) { x = 0.0; z = -0.022; }
+
+          out.x = x; out.y = y; out.z = z;
+          var collarAO = lerp(0.55, 1.0, smoothstep(0.0, 0.16, v));
+          var tipAO = lerp(1.0, 0.78, smoothstep(0.75, 1.0, v));
+          var foldAO = 0.88 + Math.sin(theta * 7.0 + 0.25) * 0.07;
+          var ao = clamp(collarAO * tipAO * foldAO * faceAO, 0.09, 1.0);
+          out.r = ao; out.g = ao; out.b = ao;
+        }, { uScale: 2.0, vScale: 1.8, autoRadial: true, weldSeam: true });
+
+        var mesh = new THREE.Mesh(geo, hoodMat);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        group.add(mesh);
+        group.userData = { mesh: mesh };
+        return group;
+      }
+
+      /* Mangas anchas remangadas con raíz afinada y doblez grueso en el puño */
+      function createRolledSleeve(curve, robeMat) {
+        var group = new THREE.Group();
+        var tSegs = 22, rSegs = 28;
+        var frames = curve.computeFrenetFrames(tSegs, false);
+        var vList = [];
+        var thList = [];
+
+        var geo = buildGridGeo(rSegs, tSegs, function (u, v, out) {
+          var theta = u * Math.PI * 2.0;
+          var pt = curve.getPointAt(v);
+          var fi = Math.round(v * tSegs);
+          var N = frames.normals[fi], B = frames.binormals[fi];
+
+          var r = lerp(0.056, 0.070, smoothstep(0.0, 0.42, v));
+          var cuffRoll = Math.exp(-Math.pow((v - 0.90) / 0.065, 2.0)) * 0.0155;
+          var cuffIn = v > 0.95 ? smoothstep(0.95, 1.0, v) * 0.018 : 0.0;
+          var fold = (Math.sin(theta * 5.0 + v * 4.0) * 0.0052 + Math.cos(theta * 9.0) * 0.0026) * (0.35 + 0.65 * v);
+          var rr = r + cuffRoll - cuffIn + fold;
+
+          var ca = Math.cos(theta), sa = Math.sin(theta);
+          out.x = pt.x + (N.x * ca + B.x * sa) * rr;
+          out.y = pt.y + (N.y * ca + B.y * sa) * rr;
+          out.z = pt.z + (N.z * ca + B.z * sa) * rr;
+          vList.push(v);
+          thList.push(theta);
+
+          var ao = lerp(0.54, 0.96, smoothstep(0.0, 0.36, v)) * (1.0 - smoothstep(0.92, 1.0, v) * 0.42);
+          out.r = ao; out.g = ao; out.b = ao;
+        }, { uScale: 1.0, vScale: 0.7, weldSeam: true });
+
+        geo.computeVertexNormals();
+        var pos = geo.attributes.position.array;
+        var norm = geo.attributes.normal.array;
+        var midPt = curve.getPointAt(0.5);
+        var sum = 0.0;
+        for (var i = 0; i < pos.length; i += 3) {
+          sum += norm[i] * (pos[i] - midPt.x) + norm[i + 1] * (pos[i + 1] - midPt.y) + norm[i + 2] * (pos[i + 2] - midPt.z);
+        }
+        if (sum < 0.0) {
+          flipGeoIndices(geo);
+          geo.computeVertexNormals();
+          weldSeamNormals(geo, rSegs, tSegs);
+        }
+
+        var endPt = curve.getPointAt(0.96);
+        var endT = curve.getTangentAt(0.96).normalize();
+        var darkPlug = new THREE.Mesh(
+          new THREE.CircleGeometry(0.056, 20),
+          new THREE.MeshBasicMaterial({ color: 0x030304, side: THREE.DoubleSide })
+        );
+        darkPlug.position.copy(endPt);
+        darkPlug.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), endT);
+
+        var sleeveMesh = new THREE.Mesh(geo, robeMat);
+        sleeveMesh.castShadow = true;
+        sleeveMesh.receiveShadow = true;
+        group.add(sleeveMesh);
+        group.add(darkPlug);
+        group.userData = {
+          mesh: sleeveMesh,
+          darkPlug: darkPlug,
+          curve: curve,
+          rSegs: rSegs,
+          tSegs: tSegs,
+          rest: new Float32Array(pos),
+          vWeights: new Float32Array(vList),
+          thetas: new Float32Array(thList),
+          ptTop: curve.getPointAt(0.02),
+          ptMid: curve.getPointAt(0.50),
+          ptCuff: curve.getPointAt(0.96)
+        };
+        return group;
+      }
+
+      /* ============================================================
+         5. MANOS HIPERREALISTAS: ANTEBRAZO CONTINUO + MUÑECA + PALMA
+            + DEDOS ARTICULADOS + UÑAS 3D SÓLIDAS + VENDAS ENROLLADAS
+         ============================================================ */
+      function buildSculptedNail(length, width, thickness) {
+        var uSegs = 10, vSegs = 8;
+        var geos = [];
+        var topGeo = buildGridGeo(uSegs, vSegs, function (u, v, out) {
+          var sx = (u - 0.5) * 2.0;
+          var curveW = Math.sin(clamp(v * 0.85 + 0.12, 0.0, 1.0) * Math.PI * 0.72 + 0.25);
+          var tipTaper = 1.0 - safePow(smoothstep(0.55, 1.0, v), 1.6) * 0.34;
+          var w = width * 0.5 * sx * lerp(0.84, 1.0, curveW) * tipTaper;
+          var arch = (1.0 - sx * sx) * thickness * 1.15;
+          var lenCurve = Math.sin(v * Math.PI) * thickness * 0.45;
+          out.x = w;
+          out.y = arch + lenCurve + thickness * 0.48;
+          out.z = v * length;
+          out.u = u; out.v = v;
+        }, {});
+        geos.push(topGeo);
+
+        var botGeo = buildGridGeo(uSegs, vSegs, function (u, v, out) {
+          var sx = (u - 0.5) * 2.0;
+          var curveW = Math.sin(clamp(v * 0.85 + 0.12, 0.0, 1.0) * Math.PI * 0.72 + 0.25);
+          var tipTaper = 1.0 - safePow(smoothstep(0.55, 1.0, v), 1.6) * 0.34;
+          var w = width * 0.5 * sx * lerp(0.84, 1.0, curveW) * tipTaper;
+          var arch = (1.0 - sx * sx) * thickness * 0.82;
+          out.x = w; out.y = arch - thickness * 0.15; out.z = v * length;
+          out.u = u; out.v = v;
+        }, {});
+        flipGeoIndices(botGeo);
+        botGeo.computeVertexNormals();
+        geos.push(botGeo);
+
+        /* Tapa perimetral sellada (borde libre delantero) */
+        var tipGeo = buildGridGeo(uSegs, 1, function (u, v, out) {
+          var sx = (u - 0.5) * 2.0;
+          var tipTaper = 1.0 - 0.34;
+          var w = width * 0.5 * sx * 0.88 * tipTaper;
+          out.x = w;
+          out.y = lerp((1.0 - sx * sx) * thickness * 0.82 - thickness * 0.15, (1.0 - sx * sx) * thickness * 1.15 + thickness * 0.48, v);
+          out.z = length;
+          out.u = u; out.v = 1.0;
+        }, {});
+        geos.push(tipGeo);
+
+        var merged = mergeIndexedGeos(geos);
+        merged.computeVertexNormals();
+        return merged;
+      }
+
+      /* Construye un dedo o pulgar continuo con nudillos PIP/DIP, yema y uña 3D encajada */
+      function buildArticulatedDigit(joints, radii, nailMat, skinMat, isThumb) {
+        var group = new THREE.Group();
+        var curve = new THREE.CatmullRomCurve3(joints);
+        var tSegs = isThumb ? 18 : 22;
+        var rSegs = 14;
+        var frames = curve.computeFrenetFrames(tSegs, false);
+
+        var geo = buildGridGeo(rSegs, tSegs, function (u, v, out) {
+          var th = u * Math.PI * 2.0;
+          var pt = curve.getPointAt(v);
+          var fi = Math.round(v * tSegs);
+          var N = frames.normals[fi], B = frames.binormals[fi];
+
+          var fIdx = v * (radii.length - 1);
+          var i0 = Math.min(radii.length - 2, Math.floor(fIdx));
+          var r = lerp(radii[i0], radii[i0 + 1], fIdx - i0);
+
+          /* Ensanchamientos óseos y arrugas sutiles en nudillos */
+          var pip = isThumb ? Math.exp(-Math.pow((v - 0.48) / 0.08, 2.0)) : Math.exp(-Math.pow((v - 0.36) / 0.07, 2.0));
+          var dip = isThumb ? 0.0 : Math.exp(-Math.pow((v - 0.70) / 0.06, 2.0));
+          r *= (1.0 + (pip + dip) * 0.09);
+
+          var tipCap = v > 0.90 ? Math.sqrt(Math.max(0.0, 1.0 - Math.pow((v - 0.90) / 0.10, 2.0))) : 1.0;
+          var ca = Math.cos(th), sa = Math.sin(th);
+          /* Yema ligeramente aplanada */
+          var rx = r * tipCap * 1.04;
+          var ry = r * tipCap * 0.92;
+          out.x = pt.x + (N.x * ca * rx + B.x * sa * ry);
+          out.y = pt.y + (N.y * ca * rx + B.y * sa * ry);
+          out.z = pt.z + (N.z * ca * rx + B.z * sa * ry);
+
+          var blush = (pip + dip) * 0.05 + smoothstep(0.75, 1.0, v) * 0.08;
+          var baseAO = lerp(0.84, 1.0, smoothstep(0.0, 0.18, v));
+          out.r = clamp((1.0 + blush) * baseAO, 0.5, 1.12);
+          out.g = clamp((1.0 - blush * 0.35) * baseAO, 0.45, 1.02);
+          out.b = clamp((1.0 - blush * 0.45) * baseAO, 0.42, 1.0);
+        }, { uScale: 0.45, vScale: 0.75, weldSeam: true });
+
+        geo.computeVertexNormals();
+        var pos = geo.attributes.position.array;
+        var norm = geo.attributes.normal.array;
+        var midPt = curve.getPointAt(0.5);
+        var sum = 0.0;
+        for (var i = 0; i < pos.length; i += 3) {
+          sum += norm[i] * (pos[i] - midPt.x) + norm[i + 1] * (pos[i + 1] - midPt.y) + norm[i + 2] * (pos[i + 2] - midPt.z);
+        }
+        if (sum < 0.0) {
+          flipGeoIndices(geo);
+          geo.computeVertexNormals();
+          weldSeamNormals(geo, rSegs, tSegs);
+        }
+
+        var mesh = new THREE.Mesh(geo, skinMat);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        group.add(mesh);
+
+        /* Uña curva 3D posicionada en la cara dorsal distal (+Y local relativo al eje del dedo) */
+        var nStart = curve.getPointAt(isThumb ? 0.62 : 0.73);
+        var nEnd = curve.getPointAt(isThumb ? 0.96 : 0.97);
+        var nDir = nEnd.clone().sub(nStart).normalize();
+        var nLen = nEnd.distanceTo(nStart) * 1.08;
+        var nR = radii[radii.length - 1];
+        var nWidth = nR * (isThumb ? 1.56 : 1.48);
+        var nailMesh = new THREE.Mesh(buildSculptedNail(nLen, nWidth, isThumb ? 0.0022 : 0.0018), nailMat);
+        nailMesh.position.copy(nStart);
+        /* Vector dorsal local del dedo */
+        var upDorsal = new THREE.Vector3(0, 1, 0);
+        var rightV = new THREE.Vector3().crossVectors(upDorsal, nDir);
+        if (rightV.lengthSq() < 1e-5) rightV.set(1, 0, 0);
+        rightV.normalize();
+        upDorsal.crossVectors(nDir, rightV).normalize();
+        var mat4 = new THREE.Matrix4().makeBasis(rightV, upDorsal, nDir);
+        nailMesh.quaternion.setFromRotationMatrix(mat4);
+        nailMesh.position.addScaledVector(upDorsal, nR * 0.64);
+        nailMesh.castShadow = true;
+        group.add(nailMesh);
+
+        return group;
+      }
+
+      /* Construye antebrazo continuo -> muñeca -> palma -> 5 dedos + uñas + máscara de piel (cero costuras) */
+      function buildContinuousArmAndHand(armCurve, isLeft, skinMat, nailMat, bandageMat, hasBandages) {
+        var root = new THREE.Group();
+        var tSegs = 40, rSegs = 26;
+        var armPts = armCurve.getPoints(tSegs);
+        var frames = armCurve.computeFrenetFrames(tSegs, false);
+
+        /* Función helper para evaluar la sección anatómica del antebrazo (utilizada también por las vendas!) */
+        function evalForearmSection(v, th) {
+          var rx, ry;
+          if (v < 0.30) {
+            rx = lerp(0.044, 0.039, v / 0.30);
+            ry = lerp(0.041, 0.036, v / 0.30);
+          } else {
+            var tv = (v - 0.30) / 0.70;
+            rx = lerp(0.039, 0.025, safePow(tv, 0.90));
+            ry = lerp(0.036, 0.019, safePow(tv, 0.85));
+          }
+          /* Músculo braquiorradial + hueso cubital + tendones flexores */
+          var belly = Math.exp(-Math.pow((v - 0.28) / 0.20, 2.0)) * 0.0045 * Math.cos(th - 0.8);
+          var ulna = Math.exp(-Math.pow((v - 0.55) / 0.38, 2.0)) * 0.0022 * Math.sin(th * 2.0 + 0.6);
+          var styloid = Math.exp(-Math.pow((v - 0.92) / 0.045, 2.0)) * 0.0032 * Math.abs(Math.cos(th));
+          var vein = Math.exp(-Math.pow(Math.sin(th * 3.0 + v * 2.6), 2.0) / 0.05) * 0.0011 * smoothstep(0.18, 0.90, v);
+          return {
+            rx: rx + belly + ulna + styloid + vein,
+            ry: ry + belly * 0.7 + ulna * 0.5 + vein
+          };
+        }
+
+        var forearmGeo = buildGridGeo(rSegs, tSegs, function (u, v, out) {
+          var th = u * Math.PI * 2.0;
+          var pt = armPts[Math.round(v * tSegs)];
+          var fi = Math.round(v * tSegs);
+          var N = frames.normals[fi], B = frames.binormals[fi];
+          var sec = evalForearmSection(v, th);
+          var ca = Math.cos(th), sa = Math.sin(th);
+          out.x = pt.x + N.x * ca * sec.rx + B.x * sa * sec.ry;
+          out.y = pt.y + N.y * ca * sec.rx + B.y * sa * sec.ry;
+          out.z = pt.z + N.z * ca * sec.rx + B.z * sa * sec.ry;
+          /* Sombra suave en la parte superior oculta dentro de la manga */
+          var sleeveAO = lerp(0.24, 1.0, smoothstep(0.04, 0.28, v));
+          var wristAO = lerp(1.0, 0.92, smoothstep(0.86, 1.0, v));
+          var ao = clamp(sleeveAO * wristAO, 0.20, 1.0);
+          out.r = ao; out.g = ao * 0.98; out.b = ao * 0.97;
+        }, { uScale: 1.0, vScale: 2.0, weldSeam: true });
+
+        forearmGeo.computeVertexNormals();
+        var fPos = forearmGeo.attributes.position.array;
+        var fNorm = forearmGeo.attributes.normal.array;
+        var fMid = armCurve.getPointAt(0.5);
+        var fSum = 0.0;
+        for (var i = 0; i < fPos.length; i += 3) {
+          fSum += fNorm[i] * (fPos[i] - fMid.x) + fNorm[i + 1] * (fPos[i + 1] - fMid.y) + fNorm[i + 2] * (fPos[i + 2] - fMid.z);
+        }
+        if (fSum < 0.0) { flipGeoIndices(forearmGeo); forearmGeo.computeVertexNormals(); weldSeamNormals(forearmGeo, rSegs, tSegs); }
+
+        var forearmMesh = new THREE.Mesh(forearmGeo, skinMat);
+        forearmMesh.castShadow = true;
+        forearmMesh.receiveShadow = true;
+        root.add(forearmMesh);
+
+        /* Vendas de lino sucio muestreadas exactamente sobre el antebrazo derecho + cabo suelto hacia atrás */
+        var bandageMeshes = [];
+        var bandageTailMesh = null;
+        if (hasBandages) {
+          var wraps = 7;
+          for (var w = 0; w < wraps; w++) {
+            var v0 = 0.26 + w * 0.072;
+            var v1 = v0 + 0.086;
+            var wGeo = buildGridGeo(24, 5, function (u, vv, out) {
+              var th = u * Math.PI * 2.0;
+              var vt = clamp(lerp(v0, v1, vv) + Math.sin(th) * 0.009, 0.22, 0.88);
+              var fi = Math.round(vt * tSegs);
+              var pt = armPts[fi];
+              var N = frames.normals[fi], B = frames.binormals[fi];
+              var sec = evalForearmSection(vt, th);
+              var thick = 0.0034 + Math.sin(vv * Math.PI) * 0.0018 + (w % 2) * 0.0006;
+              var ca = Math.cos(th), sa = Math.sin(th);
+              out.x = pt.x + N.x * ca * (sec.rx + thick) + B.x * sa * (sec.ry + thick);
+              out.y = pt.y + N.y * ca * (sec.rx + thick) + B.y * sa * (sec.ry + thick);
+              out.z = pt.z + N.z * ca * (sec.rx + thick) + B.z * sa * (sec.ry + thick);
+              var edgeAO = 0.78 + Math.sin(vv * Math.PI) * 0.22;
+              out.r = edgeAO; out.g = edgeAO; out.b = edgeAO;
+            }, { uScale: 1.5, vScale: 1.0, weldSeam: true });
+            wGeo.computeVertexNormals();
+            var wp = wGeo.attributes.position.array, wn = wGeo.attributes.normal.array;
+            var wc = armCurve.getPointAt((v0 + v1) * 0.5);
+            var wSum = 0.0;
+            for (var k = 0; k < wp.length; k += 3) {
+              wSum += wn[k] * (wp[k] - wc.x) + wn[k + 1] * (wp[k + 1] - wc.y) + wn[k + 2] * (wp[k + 2] - wc.z);
+            }
+            if (wSum < 0.0) { flipGeoIndices(wGeo); wGeo.computeVertexNormals(); weldSeamNormals(wGeo, 24, 5); }
+            var bm = new THREE.Mesh(wGeo, bandageMat);
+            bm.castShadow = true; bm.receiveShadow = true;
+            root.add(bm);
+            bandageMeshes.push(bm);
+          }
+
+          /* Cabo suelto saliendo hacia atrás/afuera lejos de la mano derecha */
+          var tailAnchor = armCurve.getPointAt(0.76);
+          var tailGeo = buildGridGeo(4, 14, function (u, v, out) {
+            var sw = (u - 0.5) * 0.015;
+            out.x = tailAnchor.x - 0.030 - v * 0.022 + sw * 0.25;
+            out.y = tailAnchor.y - v * 0.145;
+            out.z = tailAnchor.z - 0.018 - Math.sin(v * Math.PI) * 0.024 - v * 0.018 + sw * 0.85;
+            out.r = lerp(0.95, 0.72, v); out.g = out.r; out.b = out.r;
+          }, {});
+          var tMat = bandageMat.clone();
+          tMat.side = THREE.DoubleSide;
+          bandageTailMesh = new THREE.Mesh(tailGeo, tMat);
+          bandageTailMesh.castShadow = true;
+          root.add(bandageTailMesh);
+        }
+
+        /* --- MANO EN ESPACIO LOCAL (CHIRALIDAD ANATÓMICA EXACTA) --- */
+        var handGroup = new THREE.Group();
+        var wristPt = armCurve.getPointAt(1.0);
+        var wristDir = armCurve.getTangentAt(1.0).normalize();
+        var thumbSign = isLeft ? -1.0 : 1.0;
+
+        /* Base ortonormal verificada: Z = distal, Y = dorsal (reverso), X = radial (derecho) / ulnar (izquierdo) */
+        var dorsalRef = isLeft
+          ? new THREE.Vector3(0.18, 0.96, -0.18).normalize()
+          : new THREE.Vector3(-0.98, 0.08, 0.16).normalize();
+        var basisZ = wristDir.clone().normalize();
+        var basisX = new THREE.Vector3().crossVectors(dorsalRef, basisZ).normalize();
+        var basisY = new THREE.Vector3().crossVectors(basisZ, basisX).normalize();
+        var handMat4 = new THREE.Matrix4().makeBasis(basisX, basisY, basisZ);
+
+        handGroup.position.copy(wristPt).addScaledVector(basisZ, -0.008); // embutida 8mm dentro del antebrazo (cero rendija!)
+        handGroup.quaternion.setFromRotationMatrix(handMat4);
+        root.add(handGroup);
+
+        /* Palma esculpida continua (metacarpianos, eminencia tenar/hipotenar, hueco palmar, tendones y venas dorsales) */
+        var pLen = 0.086;
+        var palmGeo = buildGridGeo(28, 18, function (u, v, out) {
+          var th = u * Math.PI * 2.0; // sin(th) > 0 dorsal (+Y), sin(th) < 0 palma (-Y)
+          var ca = Math.cos(th), sa = Math.sin(th);
+          /* Ancho natural: muñeca estrecha -> nudillos anchos -> borde distal redondeado */
+          var halfW = lerp(0.025, 0.041, safePow(smoothstep(0.0, 0.72, v), 0.78));
+          var halfH = lerp(0.0185, 0.0135, smoothstep(0.0, 0.80, v));
+          var capScale = v > 0.86 ? Math.sqrt(Math.max(0.0, 1.0 - Math.pow((v - 0.86) / 0.14, 2.0))) : 1.0;
+
+          var x = ca * halfW * capScale;
+          var y = sa * halfH * capScale;
+          var z = v * pLen;
+
+          /* Relieve anatómico: eminencia tenar (pulgar), hipotenar (meñique), hueco palmar */
+          var rxSign = x * thumbSign;
+          var thenar = sa < 0 ? Math.exp(-Math.pow((rxSign - 0.022) / 0.018, 2.0) - Math.pow((v - 0.34) / 0.24, 2.0)) * 0.0075 : 0.0;
+          var hypothenar = sa < 0 ? Math.exp(-Math.pow((rxSign + 0.024) / 0.016, 2.0) - Math.pow((v - 0.42) / 0.26, 2.0)) * 0.0050 : 0.0;
+          var palmHollow = sa < 0 ? Math.exp(-Math.pow(x / 0.019, 2.0) - Math.pow((v - 0.56) / 0.20, 2.0)) * 0.0040 : 0.0;
+          y -= (thenar + hypothenar - palmHollow);
+
+          /* Tendones extensores dorsales + red venosa + 4 nudillos MCP */
+          var tendons = sa > 0 ? Math.pow(Math.abs(Math.sin(x * 135.0)), 6.0) * 0.0014 * smoothstep(0.08, 0.82, v) : 0.0;
+          var veins = sa > 0 ? Math.exp(-Math.pow((x * 38.0 - Math.sin(v * 6.5) * 0.55), 2.0) / 0.08) * 0.0015 * smoothstep(0.15, 0.72, v) : 0.0;
+          var knuckleBump = sa > 0 ? Math.exp(-Math.pow((v - 0.84) / 0.09, 2.0)) * (0.0022 + 0.0016 * Math.max(0.0, Math.cos((x / 0.036) * Math.PI * 3.0))) : 0.0;
+          y += tendons + veins + knuckleBump;
+
+          out.x = x; out.y = y; out.z = z;
+          var veinBlue = veins * 36.0;
+          var flush = knuckleBump * 22.0 + (thenar + hypothenar) * 4.0;
+          var wristAO = lerp(0.86, 1.0, smoothstep(0.0, 0.14, v));
+          out.r = clamp((1.0 + flush - veinBlue * 0.35) * wristAO, 0.5, 1.12);
+          out.g = clamp((1.0 - flush * 0.30 - veinBlue * 0.08) * wristAO, 0.5, 1.05);
+          out.b = clamp((1.0 - flush * 0.35 + veinBlue * 0.38) * wristAO, 0.5, 1.08);
+        }, { uScale: 0.9, vScale: 0.9, weldSeam: true });
+        ensureOutwardRadial(palmGeo, true, 0, 0);
+        weldSeamNormals(palmGeo, 28, 18);
+        var palmMesh = new THREE.Mesh(palmGeo, skinMat);
+        palmMesh.castShadow = true;
+        palmMesh.receiveShadow = true;
+        handGroup.add(palmMesh);
+
+        /* Posición y pose de los 5 dedos (el izquierdo forma una pinza realista exacta sobre el rosario) */
+        var fDefs = isLeft ? [
+          // Mano izquierda sosteniendo rosario (índice y pulgar pinzando cerca juntos)
+          { x:  thumbSign * 0.029, len: [0.038, 0.024, 0.019], rad: [0.0086, 0.0074, 0.0063, 0.0052], curls: [0.34, 0.58, 0.44], splay:  0.04 },
+          { x:  thumbSign * 0.009, len: [0.043, 0.027, 0.021], rad: [0.0088, 0.0076, 0.0064, 0.0053], curls: [0.46, 0.62, 0.36], splay: -0.02 },
+          { x: -thumbSign * 0.012, len: [0.040, 0.025, 0.019], rad: [0.0083, 0.0072, 0.0061, 0.0050], curls: [0.58, 0.72, 0.40], splay: -0.06 },
+          { x: -thumbSign * 0.031, len: [0.031, 0.020, 0.016], rad: [0.0072, 0.0062, 0.0053, 0.0044], curls: [0.68, 0.76, 0.42], splay: -0.10 }
+        ] : [
+          // Mano derecha relajada siniestra
+          { x:  thumbSign * 0.028, len: [0.040, 0.025, 0.019], rad: [0.0086, 0.0074, 0.0062, 0.0051], curls: [0.18, 0.24, 0.16], splay:  0.09 },
+          { x:  thumbSign * 0.009, len: [0.045, 0.028, 0.021], rad: [0.0089, 0.0076, 0.0064, 0.0052], curls: [0.24, 0.30, 0.20], splay:  0.02 },
+          { x: -thumbSign * 0.012, len: [0.041, 0.026, 0.020], rad: [0.0084, 0.0072, 0.0061, 0.0049], curls: [0.32, 0.36, 0.22], splay: -0.04 },
+          { x: -thumbSign * 0.031, len: [0.032, 0.020, 0.017], rad: [0.0072, 0.0062, 0.0052, 0.0043], curls: [0.40, 0.42, 0.24], splay: -0.10 }
+        ];
+
+        var indexTipLocal = new THREE.Vector3();
+        fDefs.forEach(function (fd, fIdx) {
+          var p0 = new THREE.Vector3(fd.x, 0.000, pLen - 0.014); // embutido en la palma
+          var ang = 0.0;
+          var cur = p0.clone();
+          var pts = [p0];
+          for (var s = 0; s < 3; s++) {
+            ang += fd.curls[s];
+            var dz = Math.cos(ang) * fd.len[s];
+            var dy = -Math.sin(ang) * fd.len[s]; // siempre flexión hacia la palma (-Y)
+            var dx = fd.splay * fd.len[s];
+            cur = new THREE.Vector3(cur.x + dx, cur.y + dy, cur.z + dz);
+            pts.push(cur);
+          }
+          if (fIdx === 0) indexTipLocal.copy(pts[3]);
+          handGroup.add(buildArticulatedDigit(pts, fd.rad, nailMat, skinMat, false));
+        });
+
+        /* Pulgar oponible */
+        var thPts = isLeft ? [
+          new THREE.Vector3(thumbSign * 0.026, -0.008, 0.026),
+          new THREE.Vector3(thumbSign * 0.044, -0.022, 0.056),
+          new THREE.Vector3(thumbSign * 0.040, -0.032, 0.088),
+          new THREE.Vector3(thumbSign * 0.031, -0.030, 0.118)
+        ] : [
+          new THREE.Vector3(thumbSign * 0.026, -0.008, 0.026),
+          new THREE.Vector3(thumbSign * 0.049, -0.018, 0.054),
+          new THREE.Vector3(thumbSign * 0.052, -0.026, 0.082),
+          new THREE.Vector3(thumbSign * 0.046, -0.031, 0.106)
+        ];
+        var thumbTipLocal = thPts[3].clone();
+        handGroup.add(buildArticulatedDigit(thPts, [0.0125, 0.0102, 0.0086, 0.0072], nailMat, skinMat, true));
+
+        /* Puente interdigital suave (membrana pulgar-índice) */
+        var webGeo = buildGridGeo(6, 5, function (u, v, out) {
+          var a = new THREE.Vector3(thumbSign * 0.030, -0.006, 0.056);
+          var b = new THREE.Vector3(thumbSign * 0.040, -0.018, 0.068);
+          var c = new THREE.Vector3(thumbSign * 0.029, -0.001, pLen - 0.010);
+          var pTop = new THREE.Vector3().lerpVectors(a, c, u);
+          var pBot = new THREE.Vector3().lerpVectors(b, c, u);
+          var p = new THREE.Vector3().lerpVectors(pTop, pBot, v);
+          out.x = p.x; out.y = p.y; out.z = p.z;
+          out.r = 0.88; out.g = 0.84; out.b = 0.83;
+        }, {});
+        var webMat = skinMat.clone();
+        webMat.side = THREE.DoubleSide;
+        handGroup.add(new THREE.Mesh(webGeo, webMat));
+
+        /* Punto exacto de pinza entre índice y pulgar en el espacio de la mano */
+        var pinchLocal = indexTipLocal.clone().lerp(thumbTipLocal, 0.5);
+
+        return {
+          root: root,
+          forearmMesh: forearmMesh,
+          bandageMeshes: bandageMeshes,
+          bandageTailMesh: bandageTailMesh,
+          hand: handGroup,
+          armCurve: armCurve,
+          pinchLocal: pinchLocal,
+          restHandPos: handGroup.position.clone(),
+          restHandQuat: handGroup.quaternion.clone()
+        };
+      }
+
+      /* ============================================================
+         6. CUERDA TRENZADA DE 3 CABOS, VERLET MULTI-SEGMENTO Y BOTAS
+         ============================================================ */
+      function buildTwistedCord(curve, radius, turns, tSegs, rSegs) {
+        var frames = curve.computeFrenetFrames(tSegs, false);
+        var geo = buildGridGeo(rSegs * 3, tSegs, function (u, v, out) {
+          var th = u * Math.PI * 2.0;
+          var pt = curve.getPointAt(v);
+          var fi = Math.min(tSegs, Math.round(v * tSegs));
+          var N = frames.normals[fi], B = frames.binormals[fi];
+          var twist = th - v * turns * Math.PI * 2.0;
+          /* Perfil trilobular real de 3 cabos trenzados helicoidalmente */
+          var lobe = Math.abs(Math.cos(twist * 1.5));
+          var rr = radius * (0.64 + 0.44 * safePow(lobe, 0.55));
+          var ca = Math.cos(th), sa = Math.sin(th);
+          out.x = pt.x + (N.x * ca + B.x * sa) * rr;
+          out.y = pt.y + (N.y * ca + B.y * sa) * rr;
+          out.z = pt.z + (N.z * ca + B.z * sa) * rr;
+          var ao = 0.56 + 0.44 * safePow(lobe, 0.72);
+          out.r = ao; out.g = ao; out.b = ao;
+        }, { uScale: 1.0, vScale: turns * 0.45, weldSeam: true });
+        geo.computeVertexNormals();
+        var pos = geo.attributes.position.array, nrm = geo.attributes.normal.array;
+        var sum = 0.0;
+        for (var i = 0; i < pos.length; i += 3) {
+          var fi = Math.min(tSegs, Math.floor((i / 3) / (rSegs * 3 + 1)));
+          var cp = curve.getPointAt(fi / tSegs);
+          sum += nrm[i] * (pos[i] - cp.x) + nrm[i + 1] * (pos[i + 1] - cp.y) + nrm[i + 2] * (pos[i + 2] - cp.z);
+        }
+        if (sum < 0.0) { flipGeoIndices(geo); geo.computeVertexNormals(); weldSeamNormals(geo, rSegs * 3, tSegs); }
+        return geo;
+      }
+
+      function createFranciscanKnot(ropeMat) {
+        var g = new THREE.Group();
+        for (var i = 0; i < 3; i++) {
+          var t = new THREE.Mesh(new THREE.TorusGeometry(0.0145, 0.0046, 8, 16), ropeMat);
+          t.rotation.x = Math.PI * 0.5;
+          t.position.y = (i - 1) * 0.0085;
+          t.castShadow = true;
+          g.add(t);
+        }
+        return g;
+      }
+
+      function buildDynamicTwistedCordGeo(len, radius, turns, tSegs, rSegs) {
+        var straight = new THREE.CatmullRomCurve3([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, -len, 0)]);
+        var geo = buildTwistedCord(straight, radius, turns, tSegs, rSegs);
+        geo.computeVertexNormals();
+        var pos = geo.attributes.position.array, nrm = geo.attributes.normal.array;
+        var count = geo.attributes.position.count;
+        var tNorm = new Float32Array(count), offX = new Float32Array(count), offZ = new Float32Array(count);
+        for (var i = 0; i < count; i++) {
+          var i3 = i * 3;
+          offX[i] = pos[i3];
+          tNorm[i] = clamp(-pos[i3 + 1] / (len || 1.0), 0.0, 1.0);
+          offZ[i] = pos[i3 + 2];
+        }
+        geo.userData = { tNorm: tNorm, offX: offX, offZ: offZ, restN: new Float32Array(nrm) };
+        return geo;
+      }
+
+      function buildDynamicThinCordGeo(len, radius, tSegs, rSegs) {
+        var geo = buildGridGeo(rSegs, tSegs, function (u, v, out) {
+          var a = u * Math.PI * 2.0;
+          out.x = Math.cos(a) * radius;
+          out.y = -v * len;
+          out.z = Math.sin(a) * radius;
+          out.u = u; out.v = v * 3.0;
+        }, { weldSeam: true });
+        ensureOutwardRadial(geo, true, 0, 0);
+        weldSeamNormals(geo, rSegs, tSegs);
+        var pos = geo.attributes.position.array, nrm = geo.attributes.normal.array;
+        var count = geo.attributes.position.count;
+        var tNorm = new Float32Array(count), offX = new Float32Array(count), offZ = new Float32Array(count);
+        for (var i = 0; i < count; i++) {
+          var i3 = i * 3;
+          offX[i] = pos[i3];
+          tNorm[i] = clamp(-pos[i3 + 1] / (len || 1.0), 0.0, 1.0);
+          offZ[i] = pos[i3 + 2];
+        }
+        geo.userData = { tNorm: tNorm, offX: offX, offZ: offZ, restN: new Float32Array(nrm) };
+        return geo;
+      }
+
+      function createVerletChain(nodeCount, segLens, radii) {
+        var nodes = [];
+        for (var i = 0; i < nodeCount; i++) {
+          nodes.push({
+            x: 0, y: 0, z: 0,
+            px: 0, py: 0, pz: 0,
+            r: radii[i] !== undefined ? radii[i] : radii[radii.length - 1],
+            nx: 0, ny: 0, nz: 1,
+            tx: 0, ty: -1, tz: 0,
+            bx: 1, by: 0, bz: 0
+          });
+        }
+        return { nodes: nodes, segLens: segLens.slice() };
+      }
+
+      function computeChainFrames(chain, refFwdX, refFwdZ) {
+        var nodes = chain.nodes, m = nodes.length;
+        for (var i = 0; i < m; i++) {
+          var p0 = nodes[Math.max(0, i - 1)], p1 = nodes[Math.min(m - 1, i + 1)];
+          var tx = p1.x - p0.x, ty = p1.y - p0.y, tz = p1.z - p0.z;
+          var tLen = Math.hypot(tx, ty, tz) || 1.0;
+          tx /= tLen; ty /= tLen; tz /= tLen;
+          var nd = nodes[i];
+          nd.tx = tx; nd.ty = ty; nd.tz = tz;
+          var nx, ny, nz;
+          if (i === 0) {
+            var dot0 = refFwdX * tx + refFwdZ * tz;
+            nx = refFwdX - tx * dot0; ny = -ty * dot0; nz = refFwdZ - tz * dot0;
+            var nL0 = Math.hypot(nx, ny, nz);
+            if (nL0 < 1e-4) { nx = 1; ny = 0; nz = 0; } else { nx /= nL0; ny /= nL0; nz /= nL0; }
+          } else {
+            var prev = nodes[i - 1];
+            var dotp = prev.nx * tx + prev.ny * ty + prev.nz * tz;
+            nx = prev.nx - tx * dotp; ny = prev.ny - ty * dotp; nz = prev.nz - tz * dotp;
+            var nLp = Math.hypot(nx, ny, nz) || 1.0;
+            nx /= nLp; ny /= nLp; nz /= nLp;
+          }
+          var utx = -tx, uty = -ty, utz = -tz;
+          nd.nx = nx; nd.ny = ny; nd.nz = nz;
+          nd.bx = ny * utz - nz * uty;
+          nd.by = nz * utx - nx * utz;
+          nd.bz = nx * uty - ny * utx;
+        }
+      }
+
+      function sampleVerletChain(chain, t, maxNodeIdx, outP, outF) {
+        var nodes = chain.nodes;
+        var maxIdx = maxNodeIdx !== undefined ? maxNodeIdx : (nodes.length - 1);
+        var f = clamp(t, 0.0, 1.0) * maxIdx;
+        var i0 = Math.min(maxIdx - 1, Math.floor(f));
+        var a = f - i0;
+        var n0 = nodes[i0], n1 = nodes[i0 + 1];
+        outP.x = lerp(n0.x, n1.x, a); outP.y = lerp(n0.y, n1.y, a); outP.z = lerp(n0.z, n1.z, a);
+        if (outF) {
+          var nx = lerp(n0.nx, n1.nx, a), ny = lerp(n0.ny, n1.ny, a), nz = lerp(n0.nz, n1.nz, a);
+          var nL = Math.hypot(nx, ny, nz) || 1.0; nx /= nL; ny /= nL; nz /= nL;
+          var tx = lerp(n0.tx, n1.tx, a), ty = lerp(n0.ty, n1.ty, a), tz = lerp(n0.tz, n1.tz, a);
+          var tL = Math.hypot(tx, ty, tz) || 1.0; tx /= tL; ty /= tL; tz /= tL;
+          var bx = ny * (-tz) - nz * (-ty), by = nz * (-tx) - nx * (-tz), bz = nx * (-ty) - ny * (-tx);
+          var bL = Math.hypot(bx, by, bz) || 1.0; bx /= bL; by /= bL; bz /= bL;
+          outF.nx = nx; outF.ny = ny; outF.nz = nz;
+          outF.tx = tx; outF.ty = ty; outF.tz = tz;
+          outF.bx = bx; outF.by = by; outF.bz = bz;
+        }
+      }
+
+      var _cordSampleP = { x: 0, y: 0, z: 0 };
+      var _cordSampleF = { nx: 1, ny: 0, nz: 0, tx: 0, ty: -1, tz: 0, bx: 0, by: 0, bz: 1 };
+      function updateDynamicCordMesh(mesh, chain, maxNodeIdx) {
+        var geo = mesh.geometry, ud = geo.userData;
+        var pAttr = geo.attributes.position, nAttr = geo.attributes.normal;
+        var pArr = pAttr.array, nArr = nAttr.array;
+        var tNorm = ud.tNorm, offX = ud.offX, offZ = ud.offZ, restN = ud.restN;
+        for (var i = 0; i < pAttr.count; i++) {
+          sampleVerletChain(chain, tNorm[i], maxNodeIdx, _cordSampleP, _cordSampleF);
+          var ox = offX[i], oz = offZ[i], i3 = i * 3;
+          pArr[i3]     = _cordSampleP.x + _cordSampleF.nx * ox + _cordSampleF.bx * oz;
+          pArr[i3 + 1] = _cordSampleP.y + _cordSampleF.ny * ox + _cordSampleF.by * oz;
+          pArr[i3 + 2] = _cordSampleP.z + _cordSampleF.nz * ox + _cordSampleF.bz * oz;
+          var rnx = restN[i3], rny = restN[i3 + 1], rnz = restN[i3 + 2];
+          var vx = _cordSampleF.nx * rnx + (-_cordSampleF.tx) * rny + _cordSampleF.bx * rnz;
+          var vy = _cordSampleF.ny * rnx + (-_cordSampleF.ty) * rny + _cordSampleF.by * rnz;
+          var vz = _cordSampleF.nz * rnx + (-_cordSampleF.tz) * rny + _cordSampleF.bz * rnz;
+          var inv = 1.0 / (Math.hypot(vx, vy, vz) || 1.0);
+          nArr[i3] = vx * inv; nArr[i3 + 1] = vy * inv; nArr[i3 + 2] = vz * inv;
+        }
+        pAttr.needsUpdate = true;
+        nAttr.needsUpdate = true;
+      }
+
+      function createCordAndTassels(ropeMat, dynamicParent) {
+        var group = new THREE.Group();
+        var pts = [];
+        var tmp = { x: 0, y: 0, z: 0 };
+        for (var i = 0; i <= 40; i++) {
+          var theta = (i / 40) * Math.PI * 2.0;
+          evalBeltSurfacePoint(theta, BELT_Y, tmp);
+          var rad = Math.hypot(tmp.x, tmp.z) || 1.0;
+          pts.push(new THREE.Vector3(tmp.x + (tmp.x / rad) * 0.009, tmp.y, tmp.z + (tmp.z / rad) * 0.009));
+        }
+        var beltMesh = new THREE.Mesh(buildTwistedCord(new THREE.CatmullRomCurve3(pts, true), 0.0115, 22, 128, 7), ropeMat);
+        beltMesh.castShadow = true;
+        beltMesh.receiveShadow = true;
+        group.add(beltMesh);
+
+        var knotPos = evalBeltSurfacePoint(-0.34, BELT_Y, { x: 0, y: 0, z: 0 });
+        var knot = new THREE.Mesh(new THREE.TorusKnotGeometry(0.017, 0.0068, 28, 8, 2, 3), ropeMat);
+        knot.position.set(knotPos.x - 0.006, knotPos.y - 0.002, knotPos.z + 0.016);
+        knot.scale.set(1.0, 0.85, 0.72);
+        knot.castShadow = true;
+        group.add(knot);
+
+        var tails = [];
+        var configs = [
+          { dx: -0.016, dz: 0.025, len: 0.54, knots: [0.36, 0.62, 0.84], drag: 0.986 },
+          { dx:  0.012, dz: 0.029, len: 0.46, knots: [0.42, 0.74],       drag: 0.984 }
+        ];
+        var nodeCount = 10;
+        configs.forEach(function (cfg, idx) {
+          var restAnchor = new THREE.Vector3(knotPos.x + cfg.dx, knotPos.y - 0.008, knotPos.z + cfg.dz);
+          var segLen = cfg.len / (nodeCount - 1);
+          var segLens = [], radii = [];
+          for (var s = 0; s < nodeCount - 1; s++) segLens.push(segLen);
+          for (var ni = 0; ni < nodeCount; ni++) {
+            var tn = ni / (nodeCount - 1), rCol = 0.0145;
+            for (var ki = 0; ki < cfg.knots.length; ki++) {
+              if (Math.abs(tn - cfg.knots[ki]) < 0.095) rCol = Math.max(rCol, 0.0235);
+            }
+            radii.push(rCol);
+          }
+
+          var chain = createVerletChain(nodeCount, segLens, radii);
+          var cordMesh = new THREE.Mesh(buildDynamicTwistedCordGeo(cfg.len, 0.0082, 11, 48, 6), ropeMat);
+          cordMesh.castShadow = true; cordMesh.receiveShadow = true;
+          dynamicParent.add(cordMesh);
+
+          var knotMeshes = cfg.knots.map(function (kt) {
+            var kn = createFranciscanKnot(ropeMat);
+            dynamicParent.add(kn);
+            return { t: kt, group: kn };
+          });
+
+          var tasselGroup = new THREE.Group(), tasselFibers = [];
+          for (var f = 0; f < 6; f++) {
+            var fa = (f / 6) * Math.PI * 2;
+            var fg = new THREE.CylinderGeometry(0.0018, 0.00045, 0.042, 5);
+            fg.translate(0, -0.021, 0);
+            var fm = new THREE.Mesh(fg, ropeMat);
+            fm.position.set(Math.cos(fa) * 0.0038, 0, Math.sin(fa) * 0.0038);
+            var baseRx = Math.sin(fa) * 0.24, baseRz = Math.cos(fa) * 0.24;
+            fm.rotation.set(baseRx, 0, baseRz);
+            tasselGroup.add(fm);
+            tasselFibers.push({ mesh: fm, baseRx: baseRx, baseRz: baseRz, fa: fa });
+          }
+          dynamicParent.add(tasselGroup);
+
+          tails.push({
+            restAnchor: restAnchor,
+            chain: chain,
+            cordMesh: cordMesh,
+            knotMeshes: knotMeshes,
+            tasselGroup: tasselGroup,
+            tasselFibers: tasselFibers,
+            drag: cfg.drag,
+            phaseOff: idx * 1.4
+          });
+        });
+
+        return { group: group, tails: tails };
+      }
+
+      function createBoot(leatherMat) {
+        var g = new THREE.Group();
+        var sole = new THREE.Mesh(new THREE.BoxGeometry(0.092, 0.022, 0.235), leatherMat);
+        sole.position.set(0, 0.011, 0.036);
+        sole.castShadow = true; sole.receiveShadow = true;
+        g.add(sole);
+        var vamp = new THREE.Mesh(new THREE.SphereGeometry(0.056, 16, 12), leatherMat);
+        vamp.scale.set(0.84, 0.72, 1.56);
+        vamp.position.set(0, 0.046, 0.068);
+        vamp.castShadow = true;
+        g.add(vamp);
+        var shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.056, 0.050, 0.26, 16), leatherMat);
+        shaft.position.set(0, 0.16, 0.0);
+        shaft.castShadow = true;
+        g.add(shaft);
+        return g;
+      }
+
+      /* Rosario gótico en doble péndulo físico */
+      function createGothicRosary(ironMat, beadMat) {
+        var topPivot = new THREE.Group();
+        var loopPts = [];
+        for (var i = 0; i <= 20; i++) {
+          var t = (i / 20) * Math.PI * 2.0;
+          loopPts.push(new THREE.Vector3(Math.sin(t) * 0.036, -0.112 + Math.cos(t) * 0.110, Math.sin(t * 2.0) * 0.004));
+        }
+        var loopCurve = new THREE.CatmullRomCurve3(loopPts, true);
+        var chainMesh = new THREE.Mesh(new THREE.TubeGeometry(loopCurve, 44, 0.0014, 6, true), ironMat);
+        chainMesh.castShadow = true;
+        topPivot.add(chainMesh);
+
+        var beadGeo = new THREE.SphereGeometry(0.0048, 8, 8);
+        for (var b = 0; b < 24; b++) {
+          var bp = loopCurve.getPointAt(b / 24);
+          var bm = new THREE.Mesh(beadGeo, (b % 6 === 0) ? ironMat : beadMat);
+          bm.position.copy(bp);
+          bm.scale.setScalar((b % 6 === 0) ? 1.25 : 1.0);
+          bm.castShadow = true;
+          topPivot.add(bm);
+        }
+
+        var botPivot = new THREE.Group();
+        botPivot.position.set(0, -0.222, 0);
+        topPivot.add(botPivot);
+
+        var centerMedal = new THREE.Mesh(new THREE.OctahedronGeometry(0.009, 0), ironMat);
+        centerMedal.castShadow = true;
+        botPivot.add(centerMedal);
+
+        var tailMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.0013, 0.0013, 0.095, 6), ironMat);
+        tailMesh.position.y = -0.048;
+        botPivot.add(tailMesh);
+        for (var k = 0; k < 3; k++) {
+          var kb = new THREE.Mesh(beadGeo, beadMat);
+          kb.position.y = -0.022 - k * 0.024;
+          kb.castShadow = true;
+          botPivot.add(kb);
+        }
+
+        var crossG = new THREE.Group();
+        crossG.position.y = -0.118;
+        var vert = new THREE.Mesh(new THREE.BoxGeometry(0.007, 0.088, 0.0045), ironMat);
+        var horiz = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.007, 0.0045), ironMat);
+        horiz.position.y = 0.015;
+        vert.castShadow = true; horiz.castShadow = true;
+        crossG.add(vert); crossG.add(horiz);
+        var endGeo = new THREE.OctahedronGeometry(0.0055, 0);
+        [[0, 0.046], [0, -0.046], [-0.030, 0.015], [0.030, 0.015]].forEach(function (ep) {
+          var tip = new THREE.Mesh(endGeo, ironMat);
+          tip.position.set(ep[0], ep[1], 0);
+          crossG.add(tip);
+        });
+        botPivot.add(crossG);
+
+        return { topPivot: topPivot, botPivot: botPivot };
+      }
+
+      /* ============================================================
+         7. DECORACIÓN MACABRA, PENTAGRAMA 1:1 Y RELIQUIAS VERLET
+         ============================================================ */
+      function buildBoneBundleRelic(boneMat, ironMat) {
+        var g = new THREE.Group();
+        for (var i = 0; i < 3; i++) {
+          var b = new THREE.Group();
+          var shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.0038, 0.0034, 0.068 + (i % 2) * 0.012, 8), boneMat);
+          var topE = new THREE.Mesh(new THREE.SphereGeometry(0.0055, 8, 6), boneMat);
+          topE.position.y = 0.034; topE.scale.set(1.25, 0.8, 0.9);
+          var botE = new THREE.Mesh(new THREE.SphereGeometry(0.0055, 8, 6), boneMat);
+          botE.position.y = -0.034; botE.scale.set(1.25, 0.8, 0.9);
+          b.add(shaft); b.add(topE); b.add(botE);
+          b.position.set((i - 1) * 0.007, -0.038, (i % 2) * 0.004);
+          b.rotation.z = (i - 1) * 0.14;
+          g.add(b);
+        }
+        var wire = new THREE.Mesh(new THREE.TorusGeometry(0.013, 0.0019, 6, 14), ironMat);
+        wire.rotation.x = Math.PI * 0.5;
+        wire.position.y = -0.032;
+        g.add(wire);
+        return g;
+      }
+
+      function buildIronReliquaryCage(ironMat, boneMat, waxMat) {
+        var g = new THREE.Group();
+        var cap = new THREE.Mesh(new THREE.ConeGeometry(0.019, 0.022, 6), ironMat);
+        cap.position.y = -0.014;
+        var base = new THREE.Mesh(new THREE.ConeGeometry(0.018, 0.020, 6), ironMat);
+        base.rotation.x = Math.PI;
+        base.position.y = -0.072;
+        g.add(cap); g.add(base);
+        for (var i = 0; i < 6; i++) {
+          var a = (i / 6) * Math.PI * 2;
+          var bar = new THREE.Mesh(new THREE.CylinderGeometry(0.0014, 0.0014, 0.044, 5), ironMat);
+          bar.position.set(Math.cos(a) * 0.0155, -0.043, Math.sin(a) * 0.0155);
+          g.add(bar);
+        }
+        var shard = new THREE.Mesh(new THREE.CylinderGeometry(0.0048, 0.0068, 0.030, 6), boneMat);
+        shard.position.y = -0.043; shard.rotation.z = 0.15;
+        g.add(shard);
+        var core = new THREE.Mesh(new THREE.SphereGeometry(0.0055, 8, 8), waxMat);
+        core.position.y = -0.028;
+        g.add(core);
+        return g;
+      }
+
+      function buildWaxSealParchment(waxMat, parchMat, ironMat) {
+        var g = new THREE.Group();
+        var strip = new THREE.Mesh(new THREE.PlaneGeometry(0.030, 0.092, 4, 8), parchMat);
+        var sp = strip.geometry.attributes.position.array;
+        for (var i = 0; i < sp.length; i += 3) {
+          var y = sp[i + 1];
+          sp[i + 2] = Math.sin(y * 42.0) * 0.0032 + Math.abs(sp[i]) * 0.10;
+          if (y < -0.038) sp[i] *= (0.76 + Math.sin(i * 1.9) * 0.20);
+        }
+        strip.geometry.computeVertexNormals();
+        strip.position.y = -0.050;
+        g.add(strip);
+
+        var wax = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.0165, 0.0068, 12), waxMat);
+        wax.rotation.x = Math.PI * 0.5;
+        wax.position.set(0, -0.024, 0.006);
+        g.add(wax);
+        var rim = new THREE.Mesh(new THREE.TorusGeometry(0.013, 0.0024, 6, 12), waxMat);
+        rim.position.set(0, -0.024, 0.009);
+        g.add(rim);
+        var crossBar = new THREE.Mesh(new THREE.BoxGeometry(0.0026, 0.014, 0.002), ironMat);
+        crossBar.position.set(0, -0.024, 0.010);
+        var crossArm = new THREE.Mesh(new THREE.BoxGeometry(0.009, 0.0026, 0.002), ironMat);
+        crossArm.position.set(0, -0.027, 0.010);
+        g.add(crossBar); g.add(crossArm);
+        return g;
+      }
+
+      function buildCoffinNailsRelic(ironMat) {
+        var g = new THREE.Group();
+        [[-0.004, 0.18], [0.004, -0.22], [0.0, 0.02]].forEach(function (cfg, idx) {
+          var n = new THREE.Group();
+          var shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.0028, 0.0008, 0.088, 4), ironMat);
+          var head = new THREE.Mesh(new THREE.BoxGeometry(0.010, 0.0042, 0.010), ironMat);
+          head.position.y = 0.044;
+          n.add(shaft); n.add(head);
+          n.position.set(cfg[0], -0.044, idx * 0.0025);
+          n.rotation.z = cfg[1];
+          g.add(n);
+        });
+        var bind = new THREE.Mesh(new THREE.TorusGeometry(0.009, 0.0018, 6, 12), ironMat);
+        bind.rotation.x = Math.PI * 0.5;
+        bind.position.y = -0.024;
+        g.add(bind);
+        return g;
+      }
+
+      function attachBeltRelic(beltParent, dynamicParent, theta, cordLen, buildFn, cordMat, ironMat, opts) {
+        var anchor = evalBeltSurfacePoint(theta, BELT_Y - 0.010, { x: 0, y: 0, z: 0 });
+        var outward = new THREE.Vector3(anchor.x, 0, anchor.z).normalize();
+        var restAnchor = new THREE.Vector3(anchor.x + outward.x * 0.020, anchor.y, anchor.z + outward.z * 0.020);
+
+        var ring = new THREE.Mesh(new THREE.TorusGeometry(0.0072, 0.0019, 6, 12), ironMat);
+        ring.position.copy(restAnchor);
+        ring.lookAt(restAnchor.clone().add(outward));
+        beltParent.add(ring);
+
+        var cordNodes = 7, totalNodes = cordNodes + 2;
+        var segLens = [], radii = [];
+        var cStep = cordLen / (cordNodes - 1);
+        for (var i = 0; i < cordNodes - 1; i++) segLens.push(cStep);
+        segLens.push(opts.relicMidLen || 0.044);
+        segLens.push(opts.relicBotLen || 0.046);
+        for (var ni = 0; ni < cordNodes - 1; ni++) radii.push(0.0095);
+        radii.push(opts.relicClearance || 0.021);
+        radii.push(opts.relicClearance || 0.021);
+        radii.push(opts.tipClearance || 0.019);
+
+        var chain = createVerletChain(totalNodes, segLens, radii);
+        var cordMesh = new THREE.Mesh(buildDynamicThinCordGeo(cordLen, 0.0022, 12, 6), cordMat);
+        cordMesh.castShadow = true;
+        dynamicParent.add(cordMesh);
+
+        var relicGroup = buildFn();
+        relicGroup.traverse(function (o) { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+        dynamicParent.add(relicGroup);
+
+        return {
+          restAnchor: restAnchor,
+          outward: outward,
+          chain: chain,
+          cordNodes: cordNodes,
+          cordMesh: cordMesh,
+          relicGroup: relicGroup,
+          drag: opts.drag || 0.980,
+          gain: opts.gain || 1.0,
+          twistMax: opts.twistMax || 0.22,
+          twistSpring: { x: 0, v: 0 },
+          airScale: opts.airScale || 1.0
+        };
+      }
+
+      function createOccultDecorations(monk, upperBodyOffset, beltParent) {
+        var boneTex = generateBoneTextures();
+        var ironTex = generateIronTextures();
+        var parchTex = generateParchmentTextures();
+        var sigilTex = generateSigilTextures();
+        var scapTrimTex = generateScapularTrimTextures();
+        var hemTrimTex = generateHemTrimTextures();
+
+        var boneMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: boneTex.map, normalMap: boneTex.normalMap, roughness: 0.72, metalness: 0.04 });
+        var ironMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: ironTex.map, normalMap: ironTex.normalMap, roughness: 0.50, metalness: 0.80 });
+        var waxMat = new THREE.MeshStandardMaterial({ color: 0x420a0c, roughness: 0.44, metalness: 0.05 });
+        var parchMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: parchTex.map, roughness: 0.90, side: THREE.DoubleSide });
+        var cordMat = new THREE.MeshStandardMaterial({ color: 0x26201a, roughness: 0.95 });
+
+        /* 1. Pentagrama ocultista circular 1:1 en la espalda alta de la esclavina */
+        var v0 = 0.52, R = 0.094, eps = 0.008;
+        var pT1 = evalShoulderCapeSurface(Math.PI + eps, v0, { x: 0, y: 0, z: 0 });
+        var pT0 = evalShoulderCapeSurface(Math.PI - eps, v0, { x: 0, y: 0, z: 0 });
+        var dThetaLen = Math.hypot(pT1.x - pT0.x, pT1.y - pT0.y, pT1.z - pT0.z) / (2.0 * eps);
+        var pV1 = evalShoulderCapeSurface(Math.PI, v0 + eps, { x: 0, y: 0, z: 0 });
+        var pV0 = evalShoulderCapeSurface(Math.PI, v0 - eps, { x: 0, y: 0, z: 0 });
+        var dVLen = Math.hypot(pV1.x - pV0.x, pV1.y - pV0.y, pV1.z - pV0.z) / (2.0 * eps);
+
+        var sigilMat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: sigilTex.map,
+          normalMap: sigilTex.normalMap,
+          normalScale: new THREE.Vector2(1.0, 1.0),
+          roughnessMap: sigilTex.roughnessMap,
+          roughness: 0.85,
+          metalness: 0.42,
+          transparent: true,
+          alphaTest: 0.04,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -2,
+          side: THREE.FrontSide
+        });
+
+        var sPt = { x: 0, y: 0, z: 0 };
+        var sigRefC = [], sigRefU = [], sigRefV = [];
+        var sigilGeo = buildGridGeo(24, 24, function (u, v, out) {
+          var su = u * 2.0 - 1.0, sv = v * 2.0 - 1.0;
+          var theta = Math.PI + (su * R) / dThetaLen;
+          var vv = clamp(v0 + (sv * R) / dVLen, 0.08, 0.92);
+          evalShoulderCapeSurface(theta, vv, sPt);
+          var pA = evalShoulderCapeSurface(theta + 0.012, vv, { x: 0, y: 0, z: 0 });
+          var pB = evalShoulderCapeSurface(theta, clamp(vv + 0.012, 0.08, 0.96), { x: 0, y: 0, z: 0 });
+          sigRefC.push(sPt.x, sPt.y, sPt.z);
+          sigRefU.push(pA.x, pA.y, pA.z);
+          sigRefV.push(pB.x, pB.y, pB.z);
+          var tU = new THREE.Vector3(pA.x - sPt.x, pA.y - sPt.y, pA.z - sPt.z);
+          var tV = new THREE.Vector3(pB.x - sPt.x, pB.y - sPt.y, pB.z - sPt.z);
+          var nrm = new THREE.Vector3().crossVectors(tU, tV).normalize();
+          if (nrm.z > 0) nrm.negate();
+          out.x = sPt.x + nrm.x * 0.0038;
+          out.y = sPt.y + nrm.y * 0.0038;
+          out.z = sPt.z + nrm.z * 0.0038;
+          out.u = u; out.v = v;
+        }, { uScale: 1, vScale: 1 });
+        sigilGeo.computeVertexNormals();
+        var sn = sigilGeo.attributes.normal.array, sumZ = 0.0;
+        for (var si = 2; si < sn.length; si += 3) sumZ += sn[si];
+        if (sumZ > 0) { flipGeoIndices(sigilGeo); sigilGeo.computeVertexNormals(); }
+
+        var backSigilMesh = new THREE.Mesh(sigilGeo, sigilMat);
+        backSigilMesh.userData = { refC: new Float32Array(sigRefC), refU: new Float32Array(sigRefU), refV: new Float32Array(sigRefV) };
+        upperBodyOffset.add(backSigilMesh);
+
+        /* 2. Ribetes sutiles en bordes de ambos escapulares */
+        var trimMat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: scapTrimTex.map,
+          roughness: 0.90,
+          transparent: true,
+          alphaTest: 0.05,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          side: THREE.FrontSide
+        });
+        function buildScapularTrim(centerTheta) {
+          var tmp = { x: 0, y: 0, z: 0 };
+          var halfW = 0.365;
+          var g = buildGridGeo(12, 36, function (u, v, out) {
+            var y = lerp(0.125, 1.32, v);
+            var th = centerTheta + (u - 0.5) * 2.0 * halfW;
+            evalRobePoint(th, y, tmp);
+            var rad = Math.hypot(tmp.x, tmp.z) || 1.0;
+            out.x = tmp.x + (tmp.x / rad) * 0.0112;
+            out.y = tmp.y;
+            out.z = tmp.z + (tmp.z / rad) * 0.0112;
+            out.u = u; out.v = v * 2.2;
+          }, { autoRadial: true });
+          return new THREE.Mesh(g, trimMat);
+        }
+        var scapFrontTrim = buildScapularTrim(0.0);
+        var scapBackTrim = buildScapularTrim(Math.PI);
+        monk.add(scapFrontTrim);
+        monk.add(scapBackTrim);
+
+        /* 3. Cenefa ritual con barro/ceniza y arcos ojivales en el bajo de la falda */
+        var hemTrimMat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: hemTrimTex.map,
+          roughness: 0.94,
+          transparent: true,
+          alphaTest: 0.03,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          side: THREE.FrontSide
+        });
+        var hTmp = { x: 0, y: 0, z: 0 };
+        var hemTrimGeo = buildGridGeo(72, 6, function (u, v, out) {
+          var th = u * Math.PI * 2.0;
+          var y = lerp(0.054, 0.235, v);
+          evalRobePoint(th, y, hTmp);
+          var rad = Math.hypot(hTmp.x, hTmp.z) || 1.0;
+          out.x = hTmp.x + (hTmp.x / rad) * 0.0045;
+          out.y = hTmp.y;
+          out.z = hTmp.z + (hTmp.z / rad) * 0.0045;
+          out.u = u; out.v = v;
+        }, { autoRadial: true, weldSeam: true });
+        var hemTrimMesh = new THREE.Mesh(hemTrimGeo, hemTrimMat);
+        monk.add(hemTrimMesh);
+
+        /* 4. Cuatro reliquias macabras asimétricas con cadena Verlet propia */
+        var relics = [
+          attachBeltRelic(beltParent, monk, 2.20, 0.145, function () { return buildBoneBundleRelic(boneMat, ironMat); }, cordMat, ironMat, {
+            relicMidLen: 0.042, relicBotLen: 0.040, relicClearance: 0.019, tipClearance: 0.018, drag: 0.980, gain: 1.15, twistMax: 0.24, airScale: 0.9
+          }),
+          attachBeltRelic(beltParent, monk, 2.74, 0.175, function () { return buildIronReliquaryCage(ironMat, boneMat, waxMat); }, cordMat, ironMat, {
+            relicMidLen: 0.044, relicBotLen: 0.044, relicClearance: 0.025, tipClearance: 0.023, drag: 0.988, gain: 1.25, twistMax: 0.30, airScale: 0.7
+          }),
+          attachBeltRelic(beltParent, monk, -2.35, 0.130, function () { return buildWaxSealParchment(waxMat, parchMat, ironMat); }, cordMat, ironMat, {
+            relicMidLen: 0.048, relicBotLen: 0.050, relicClearance: 0.021, tipClearance: 0.019, drag: 0.968, gain: 1.35, twistMax: 0.12, airScale: 1.45
+          }),
+          attachBeltRelic(beltParent, monk, -1.42, 0.140, function () { return buildCoffinNailsRelic(ironMat); }, cordMat, ironMat, {
+            relicMidLen: 0.044, relicBotLen: 0.046, relicClearance: 0.019, tipClearance: 0.018, drag: 0.984, gain: 1.18, twistMax: 0.22, airScale: 0.85
+          })
+        ];
+
+        return {
+          ironMat: ironMat,
+          backSigilMesh: backSigilMesh,
+          scapFrontTrim: scapFrontTrim,
+          scapBackTrim: scapBackTrim,
+          hemTrimMesh: hemTrimMesh,
+          relics: relics
+        };
+      }
+
+      /* ============================================================
+         8. FÍSICA, MARCHA BIOMECÁNICA, IK DE RODILLAS Y SKINNING
+         ============================================================ */
+      function stepSpring1D(s, target, stiffness, damping, dt) {
+        var acc = (target - s.x) * stiffness - s.v * damping;
+        s.v += acc * dt;
+        s.x += s.v * dt;
+        return s.x;
+      }
+
+      function evalLegGait(phase, stride) {
+        var u = ((phase % (Math.PI * 2.0)) + Math.PI * 2.0) % (Math.PI * 2.0) / (Math.PI * 2.0);
+        if (u < 0.60) {
+          var s = u / 0.60;
+          var z = lerp(stride, -stride, s);
+          var pitch = s < 0.16 ? lerp(-0.18, 0.0, s / 0.16) : (s > 0.78 ? lerp(0.0, 0.24, (s - 0.78) / 0.22) : 0.0);
+          var lift = s > 0.82 ? Math.sin(((s - 0.82) / 0.18) * Math.PI * 0.5) * 0.016 : 0.0;
+          return { z: z, y: lift, pitch: pitch, plantContact: s < 0.08 ? 1.0 - s / 0.08 : 0.0 };
+        }
+        var sw = (u - 0.60) / 0.40;
+        var se = sw * sw * (3.0 - 2.0 * sw);
+        var zSw = lerp(-stride, stride, se);
+        var liftSw = Math.sin(sw * Math.PI) * 0.072;
+        var pitchSw = sw < 0.35 ? lerp(0.24, 0.12, sw / 0.35) : lerp(0.12, -0.18, (sw - 0.35) / 0.65);
+        return { z: zSw, y: liftSw, pitch: pitchSw, plantContact: 0.0 };
+      }
+
+      /* Cinemática inversa analítica 2 huesos para estimar la posición exacta de cada rodilla */
+      function solveKneeIK(hipX, hipY, hipZ, footX, footY, footZ, lThigh, lShin, out) {
+        var dx = footX - hipX, dy = footY - hipY, dz = footZ - hipZ;
+        var d = Math.hypot(dx, dy, dz) || 1e-4;
+        var maxD = (lThigh + lShin) * 0.996;
+        if (d > maxD) d = maxD;
+        var cosA = clamp((lThigh * lThigh + d * d - lShin * lShin) / (2.0 * lThigh * d), -1.0, 1.0);
+        var sinA = Math.sqrt(Math.max(0.0, 1.0 - cosA * cosA));
+        var ux = dx / d, uy = dy / d, uz = dz / d;
+        var fx = 0.0 - uz * uz, fy = 0.0 - uy * uz, fz = 1.0 - uz * uz;
+        var fl = Math.hypot(fx, fy, fz) || 1.0;
+        fx /= fl; fy /= fl; fz /= fl;
+        out.x = hipX + (ux * cosA + fx * sinA) * lThigh;
+        out.y = hipY + (uy * cosA + fy * sinA) * lThigh;
+        out.z = hipZ + (uz * cosA + fz * sinA) * lThigh;
+        return out;
+      }
+
+      function createDeformRec(mesh, updateNormals) {
+        return {
+          mesh: mesh,
+          rest: new Float32Array(mesh.geometry.attributes.position.array),
+          updateNormals: updateNormals
+        };
+      }
+
+      /* Registra pesos anatómicos de codo y muñeca sobre el antebrazo y vendas continuas */
+      function createArmSkinList(meshes, armCurve) {
+        var samples = armCurve.getPoints(48);
+        return meshes.map(function (mesh) {
+          var rest = new Float32Array(mesh.geometry.attributes.position.array);
+          var count = mesh.geometry.attributes.position.count;
+          var wElbow = new Float32Array(count);
+          var wWrist = new Float32Array(count);
+          for (var i = 0; i < count; i++) {
+            var i3 = i * 3;
+            var px = rest[i3], py = rest[i3 + 1], pz = rest[i3 + 2];
+            var bestIdx = 0, bestD = 1e9;
+            for (var s = 0; s < samples.length; s++) {
+              var sp = samples[s];
+              var dd = (px - sp.x) * (px - sp.x) + (py - sp.y) * (py - sp.y) + (pz - sp.z) * (pz - sp.z);
+              if (dd < bestD) { bestD = dd; bestIdx = s; }
+            }
+            var t = bestIdx / (samples.length - 1);
+            wElbow[i] = smoothstep(0.02, 0.34, t);
+            wWrist[i] = smoothstep(0.76, 1.0, t);
+          }
+          return { mesh: mesh, rest: rest, wElbow: wElbow, wWrist: wWrist };
+        });
+      }
+
+      /* ============================================================
+         9. INICIALIZACIÓN DE LA ESCENA, LUCES, CÁMARA Y BUCLE
+         ============================================================ */
+      function init() {
+        var renderer = new THREE.WebGLRenderer({
+          antialias: true,
+          alpha: false,
+          powerPreference: 'high-performance'
+        });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.06;
+        renderer.outputEncoding = THREE.sRGBEncoding;
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        document.body.appendChild(renderer.domElement);
+
+        var scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x030304);
+        var envTex = buildStudioEnvironment(renderer);
+        if (envTex) {
+          try { scene.environment = envTex; } catch (e) {}
+        }
+
+        var camera = new THREE.PerspectiveCamera(38, window.innerWidth / window.innerHeight, 0.08, 40);
+
+        /* --- ILUMINACIÓN CLAROSCURO CINEMATOGRÁFICA --- */
+        var keyLight = new THREE.DirectionalLight(0xffdfc0, 2.35);
+        keyLight.position.set(2.4, 3.6, 2.8);
+        keyLight.castShadow = true;
+        keyLight.shadow.mapSize.set(1024, 1024);
+        keyLight.shadow.camera.near = 0.5;
+        keyLight.shadow.camera.far = 12.0;
+        keyLight.shadow.camera.left = -1.2;
+        keyLight.shadow.camera.right = 1.2;
+        keyLight.shadow.camera.top = 2.4;
+        keyLight.shadow.camera.bottom = -0.3;
+        keyLight.shadow.bias = -0.0005;
+        scene.add(keyLight);
+
+        var rimCool = new THREE.DirectionalLight(0x88b4ea, 1.85);
+        rimCool.position.set(-2.6, 2.5, -2.2);
+        scene.add(rimCool);
+
+        var rimWarm = new THREE.DirectionalLight(0xc98a5a, 1.05);
+        rimWarm.position.set(2.2, 1.9, -2.6);
+        scene.add(rimWarm);
+
+        /* Luz rasante lateral suave para esculpir la sonrisa siniestra velada y el pentagrama trasero */
+        var faceGraze = new THREE.SpotLight(0xd4b28a, 0.95, 5.0, Math.PI * 0.22, 0.72, 1.5);
+        faceGraze.position.set(-0.95, 1.58, 1.25);
+        faceGraze.target.position.set(0.0, 1.54, 0.08);
+        scene.add(faceGraze);
+        scene.add(faceGraze.target);
+
+        var hemi = new THREE.HemisphereLight(0x3a4252, 0x0b0908, 0.42);
+        scene.add(hemi);
+
+        /* --- TEXTURAS Y MATERIALES --- */
+        var woolTex = generateWoolTextures();
+        var skinTex = generateHandSkinTextures();
+        var nailTex = generateNailTextures();
+        var bandageTex = generateBandageTextures();
+        var ropeTex = generateRopeTextures();
+        var leatherTex = generateLeatherTextures();
+        var ironTex = generateIronTextures();
+
+        var robeMat = createClothMaterial(woolTex, 0x161413, 0.93, 0.16, 0x3b332d);
+        var scapularMat = createClothMaterial(woolTex, 0x0e0d0c, 0.95, 0.12, 0x2e2824);
+        var hoodMat = createClothMaterial(woolTex, 0x151312, 0.92, 0.18, 0x3e352e);
+        var skinMat = createSkinMaterial(skinTex);
+        var nailMat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: nailTex.map,
+          normalMap: nailTex.normalMap,
+          normalScale: new THREE.Vector2(0.85, 0.85),
+          roughness: 0.42,
+          metalness: 0.02
+        });
+        var bandageMat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: bandageTex.map,
+          normalMap: bandageTex.normalMap,
+          normalScale: new THREE.Vector2(1.0, 1.0),
+          roughness: 0.92,
+          vertexColors: true
+        });
+        var ropeMat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: ropeTex.map,
+          normalMap: ropeTex.normalMap,
+          normalScale: new THREE.Vector2(1.25, 1.25),
+          roughness: 0.94,
+          vertexColors: true
+        });
+        var leatherMat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: leatherTex.map,
+          normalMap: leatherTex.normalMap,
+          roughness: 0.72,
+          metalness: 0.05
+        });
+        var rosaryIronMat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: ironTex.map,
+          normalMap: ironTex.normalMap,
+          roughness: 0.44,
+          metalness: 0.84
+        });
+        var beadMat = new THREE.MeshStandardMaterial({
+          color: 0x3a322d,
+          roughness: 0.36,
+          metalness: 0.16
+        });
+
+        /* --- JERARQUÍA ANATÓMICA: PELVIS -> COLUMNA -> CUELLO / HOMBROS --- */
+        var PELVIS_PIVOT = new THREE.Vector3(0.0, 1.020, 0.0);
+        var SPINE_PIVOT = new THREE.Vector3(0.0, 1.045, 0.0);
+        var NECK_PIVOT = new THREE.Vector3(0.0, 1.430, 0.004);
+
+        var monk = new THREE.Group();
+        scene.add(monk);
+
+        /* Botas independientes al nivel del suelo */
+        var bootRight = createBoot(leatherMat);
+        bootRight.position.set(-0.105, 0.0, 0.0);
+        var bootLeft = createBoot(leatherMat);
+        bootLeft.position.set(0.105, 0.0, 0.0);
+        monk.add(bootRight);
+        monk.add(bootLeft);
+
+        /* Túnica y escapulares viven directamente en monk y se deforman vía applySkirtDeform */
+        var robeGroup = createRobeMesh(robeMat);
+        var scapFront = createScapularPanel(0.0, scapularMat);
+        var scapBack = createScapularPanel(Math.PI, scapularMat);
+        monk.add(robeGroup);
+        monk.add(scapFront);
+        monk.add(scapBack);
+
+        /* Pivote pélvico (cinturón trenzado + argollas de reliquias) */
+        var pelvisPivot = new THREE.Group();
+        pelvisPivot.position.copy(PELVIS_PIVOT);
+        var pelvisOffset = new THREE.Group();
+        pelvisOffset.position.copy(PELVIS_PIVOT).negate();
+        pelvisPivot.add(pelvisOffset);
+        monk.add(pelvisPivot);
+
+        var cordRef = createCordAndTassels(ropeMat, monk);
+        pelvisOffset.add(cordRef.group);
+
+        /* Pivote espinal (torso superior, esclavina, pentagrama, mangas y brazos) */
+        var upperBody = new THREE.Group();
+        upperBody.position.copy(SPINE_PIVOT);
+        var upperBodyOffset = new THREE.Group();
+        upperBodyOffset.position.copy(SPINE_PIVOT).negate();
+        upperBody.add(upperBodyOffset);
+        pelvisOffset.add(upperBody);
+
+        var capeGroup = createShoulderCape(robeMat);
+        upperBodyOffset.add(capeGroup);
+
+        var neckPivot = new THREE.Group();
+        neckPivot.position.copy(NECK_PIVOT);
+        var hoodOffset = new THREE.Group();
+        hoodOffset.position.copy(NECK_PIVOT).negate();
+        neckPivot.add(hoodOffset);
+        var hood = createShroudedMonkHood(hoodMat);
+        hoodOffset.add(hood);
+        upperBodyOffset.add(neckPivot);
+
+        var occultRef = createOccultDecorations(monk, upperBodyOffset, pelvisOffset);
+
+        /* --- BRAZO DERECHO (-X): VENDADO, COLGANDO RELAJADO --- */
+        var rightShoulderAnchor = new THREE.Vector3(-0.172, 1.300, 0.006);
+        var rightElbowAnchor = new THREE.Vector3(-0.238, 1.090, 0.016);
+        var rightWristAnchor = new THREE.Vector3(-0.260, 0.858, 0.098);
+
+        var rightShoulderPivot = new THREE.Group();
+        rightShoulderPivot.position.copy(rightShoulderAnchor);
+        var rightArmOffset = new THREE.Group();
+        rightArmOffset.position.copy(rightShoulderAnchor).negate();
+        rightShoulderPivot.add(rightArmOffset);
+        upperBodyOffset.add(rightShoulderPivot);
+
+        var rightSleeveCurve = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(-0.165, 1.310, 0.006),
+          new THREE.Vector3(-0.215, 1.220, 0.012),
+          new THREE.Vector3(-0.240, 1.115, 0.018)
+        ]);
+        var rightSleeve = createRolledSleeve(rightSleeveCurve, robeMat);
+        upperBodyOffset.add(rightSleeve);
+
+        var rightArmCurve = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(-0.220, 1.185, 0.014),
+          new THREE.Vector3(-0.240, 1.088, 0.018),
+          new THREE.Vector3(-0.252, 0.968, 0.056),
+          new THREE.Vector3(-0.260, 0.858, 0.098)
+        ]);
+        var rHandBuilt = buildContinuousArmAndHand(rightArmCurve, false, skinMat, nailMat, bandageMat, true);
+        rightArmOffset.add(rHandBuilt.root);
+
+        var rMeshesToSkin = [rHandBuilt.forearmMesh].concat(rHandBuilt.bandageMeshes);
+        if (rHandBuilt.bandageTailMesh) rMeshesToSkin.push(rHandBuilt.bandageTailMesh);
+        var rArmSkinList = createArmSkinList(rMeshesToSkin, rightArmCurve);
+
+        /* --- BRAZO IZQUIERDO (+X): SOSTENIENDO ROSARIO GÓTICO --- */
+        var leftShoulderAnchor = new THREE.Vector3(0.172, 1.300, 0.008);
+        var leftElbowAnchor = new THREE.Vector3(0.234, 1.088, 0.068);
+        var leftWristAnchor = new THREE.Vector3(0.155, 1.062, 0.265);
+
+        var leftShoulderPivot = new THREE.Group();
+        leftShoulderPivot.position.copy(leftShoulderAnchor);
+        var leftArmOffset = new THREE.Group();
+        leftArmOffset.position.copy(leftShoulderAnchor).negate();
+        leftShoulderPivot.add(leftArmOffset);
+        upperBodyOffset.add(leftShoulderPivot);
+
+        var leftSleeveCurve = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(0.165, 1.310, 0.006),
+          new THREE.Vector3(0.212, 1.225, 0.026),
+          new THREE.Vector3(0.232, 1.132, 0.052)
+        ]);
+        var leftSleeve = createRolledSleeve(leftSleeveCurve, robeMat);
+        upperBodyOffset.add(leftSleeve);
+
+        var leftArmCurve = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(0.222, 1.185, 0.038),
+          new THREE.Vector3(0.234, 1.088, 0.068),
+          new THREE.Vector3(0.205, 1.068, 0.175),
+          new THREE.Vector3(0.155, 1.062, 0.265)
+        ]);
+        var lHandBuilt = buildContinuousArmAndHand(leftArmCurve, true, skinMat, nailMat, bandageMat, false);
+        leftArmOffset.add(lHandBuilt.root);
+        var lArmSkinList = createArmSkinList([lHandBuilt.forearmMesh], leftArmCurve);
+
+        /* Rosario en el espacio de la escena, anclado cada fotograma al punto de pinza vivo */
+        var rosary = createGothicRosary(rosaryIronMat, beadMat);
+        scene.add(rosary.topPivot);
+
+        var robeDeformList = [
+          createDeformRec(robeGroup.userData.outerMesh, true),
+          createDeformRec(robeGroup.userData.liningMesh, false),
+          createDeformRec(robeGroup.userData.rimMesh, false),
+          createDeformRec(scapFront.userData.mesh, true),
+          createDeformRec(scapBack.userData.mesh, true),
+          createDeformRec(occultRef.scapFrontTrim, false),
+          createDeformRec(occultRef.scapBackTrim, false),
+          createDeformRec(occultRef.hemTrimMesh, false)
+        ];
+        var hoodDeformRec = createDeformRec(hood.userData.mesh, true);
+
+        /* --- CÁMARA ORBITAL SUAVE + ZOOM + PAN + DOBLE TOQUE AL ROSTRO --- */
+        var aspect0 = window.innerWidth / Math.max(1, window.innerHeight);
+        var homeDist = aspect0 < 0.72 ? 4.35 : (aspect0 < 1.0 ? 3.85 : 3.25);
+        var orbit = {
+          azimuth: 0.36,
+          polar: 1.44,
+          distance: homeDist,
+          targetY: 0.99,
+          tAzimuth: 0.36,
+          tPolar: 1.44,
+          tDistance: homeDist,
+          tTargetY: 0.99,
+          zoomedFace: false
+        };
+
+        var activePtrs = {};
+        var ptrCount = 0;
+        var prevPinchDist = 0;
+        var lastTapTime = 0;
+        var dom = renderer.domElement;
+
+        function toggleFaceZoom() {
+          orbit.zoomedFace = !orbit.zoomedFace;
+          if (orbit.zoomedFace) {
+            orbit.tTargetY = 1.56;
+            orbit.tDistance = aspect0 < 0.72 ? 1.15 : 0.95;
+            orbit.tAzimuth = 0.24;
+            orbit.tPolar = 1.49;
+          } else {
+            orbit.tTargetY = 0.99;
+            orbit.tDistance = homeDist;
+          }
+        }
+
+        dom.addEventListener('pointerdown', function (e) {
+          try { dom.setPointerCapture(e.pointerId); } catch (err) {}
+          activePtrs[e.pointerId] = { x: e.clientX, y: e.clientY, btn: e.button, shift: e.shiftKey };
+          ptrCount = Object.keys(activePtrs).length;
+          if (ptrCount === 2) {
+            var ks = Object.keys(activePtrs);
+            prevPinchDist = Math.hypot(activePtrs[ks[0]].x - activePtrs[ks[1]].x, activePtrs[ks[0]].y - activePtrs[ks[1]].y);
+          } else if (ptrCount === 1) {
+            var now = performance.now();
+            if (now - lastTapTime < 280) { toggleFaceZoom(); lastTapTime = 0; }
+            else { lastTapTime = now; }
+          }
+        });
+
+        dom.addEventListener('pointermove', function (e) {
+          var p = activePtrs[e.pointerId];
+          if (!p) return;
+          var dx = e.clientX - p.x, dy = e.clientY - p.y;
+          p.x = e.clientX; p.y = e.clientY;
+          if (ptrCount === 1) {
+            if (p.btn === 2 || p.shift) {
+              orbit.tTargetY = clamp(orbit.tTargetY + dy * 0.0028 * (orbit.tDistance / 2.6), 0.22, 1.85);
+            } else {
+              orbit.tAzimuth -= dx * 0.0072;
+              orbit.tPolar = clamp(orbit.tPolar - dy * 0.0058, 0.26, 2.75);
+            }
+          } else if (ptrCount === 2) {
+            var ks = Object.keys(activePtrs);
+            var dist = Math.hypot(activePtrs[ks[0]].x - activePtrs[ks[1]].x, activePtrs[ks[0]].y - activePtrs[ks[1]].y);
+            if (prevPinchDist > 4) {
+              orbit.tDistance = clamp(orbit.tDistance * (prevPinchDist / Math.max(dist, 4)), 0.65, 6.2);
+            }
+            prevPinchDist = dist;
+          }
+        });
+
+        function releasePtr(e) {
+          delete activePtrs[e.pointerId];
+          ptrCount = Object.keys(activePtrs).length;
+          if (ptrCount < 2) prevPinchDist = 0;
+        }
+        dom.addEventListener('pointerup', releasePtr);
+        dom.addEventListener('pointercancel', releasePtr);
+        dom.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+        dom.addEventListener('wheel', function (e) {
+          e.preventDefault();
+          orbit.tDistance = clamp(orbit.tDistance * (1.0 + Math.sign(e.deltaY) * 0.095), 0.65, 6.2);
+        }, { passive: false });
+
+        function resize() {
+          var w = window.innerWidth, h = Math.max(1, window.innerHeight);
+          aspect0 = w / h;
+          homeDist = aspect0 < 0.72 ? 4.35 : (aspect0 < 1.0 ? 3.85 : 3.25);
+          camera.aspect = aspect0;
+          camera.updateProjectionMatrix();
+          renderer.setSize(w, h);
+        }
+        window.addEventListener('resize', resize);
+        if (window.ResizeObserver) {
+          try { new ResizeObserver(resize).observe(document.body); } catch (e) {}
+        }
+
+        /* --- BOTONES REPOSAR / CAMINAR --- */
+        var btnIdle = document.getElementById('btnIdle');
+        var btnWalk = document.getElementById('btnWalk');
+        var anim = {
+          mode: 'idle',
+          walkBlend: 0.0,
+          gaitPhase: 0.0,
+          prevSin: 0.0,
+          prevPelvisX: 0.0,
+          prevPelvisY: 0.0,
+          prevPelvisZ: 0.0,
+          prevVelX: 0.0,
+          prevVelY: 0.0,
+          prevVelZ: 0.0,
+          footImpact: 0.0,
+          skirtLagX: { x: 0, v: 0 },
+          skirtLagZ: { x: 0, v: 0 },
+          skirtFlare: { x: 0, v: 0 },
+          capeLagX: { x: 0, v: 0 },
+          capeLagZ: { x: 0, v: 0 },
+          capeRightLag: { x: 0, v: 0 },
+          capeLeftLag: { x: 0, v: 0 },
+          capeBounce: { x: 0, v: 0 },
+          hoodLagX: { x: 0, v: 0 },
+          hoodLagZ: { x: 0, v: 0 },
+          rosTopX: { x: 0, v: 0 },
+          rosTopZ: { x: 0, v: 0 },
+          rosBotX: { x: 0, v: 0 },
+          rosBotZ: { x: 0, v: 0 },
+          rWristLag: { x: 0, v: 0 },
+          lWristLag: { x: 0, v: 0 },
+          rCuffLag: { x: 0, v: 0 },
+          lCuffLag: { x: 0, v: 0 },
+          headYaw: { x: 0, v: 0 },
+          headPitch: { x: 0, v: 0 },
+          headRoll: { x: 0, v: 0 },
+          leanImpulse: { x: 0, v: 0 }
+        };
+
+        /* Temporales compartidos en el scope de init() (cero ReferenceError) */
+        var tmpV = new THREE.Vector3();
+        var tmpV2 = new THREE.Vector3();
+        var tmpEul = new THREE.Euler();
+        var tmpQ1 = new THREE.Quaternion();
+        var tmpQ2 = new THREE.Quaternion();
+        var tmpId = new THREE.Quaternion();
+        var tmpPelvisQ = new THREE.Quaternion();
+        var tmpSpineQ = new THREE.Quaternion();
+        var tmpKneeR = { x: -0.105, y: 0.50, z: 0.04 };
+        var tmpKneeL = { x:  0.105, y: 0.50, z: 0.04 };
+        var _skV = new THREE.Vector3();
+        var _skQ = new THREE.Quaternion();
+        var _slV = new THREE.Vector3();
+        var _slQ = new THREE.Quaternion();
+        var _armV = new THREE.Vector3();
+        var _armQ = new THREE.Quaternion();
+        var _ancV = new THREE.Vector3();
+        var _dOut = { x: 0, y: 0, z: 0 };
+        var _cBase = { x: 0, y: 0, z: 0 };
+        var _cPC = { x: 0, y: 0, z: 0 };
+        var _cPT = { x: 0, y: 0, z: 0 };
+        var _cPY = { x: 0, y: 0, z: 0 };
+        var _colP = { x: 0, y: 0, z: 0 };
+        var _colN = { x: 0, y: 0, z: 1 };
+        var _midPt = { x: 0, y: 0, z: 0, px: 0, py: 0, pz: 0 };
+        var _cPush = { x: 0, y: 0, z: 0 };
+        var _relTmpP = { x: 0, y: 0, z: 0 };
+        var _relTmpN = { x: 0, y: 0, z: 1 };
+        var _relUp = new THREE.Vector3();
+        var _relFwd = new THREE.Vector3();
+        var _relRight = new THREE.Vector3();
+        var _relBasis = new THREE.Matrix4();
+        var _pinchWorld = new THREE.Vector3();
+
+        var skirtState = {
+          pelvisQ: new THREE.Quaternion(),
+          spineQ: new THREE.Quaternion(),
+          spineY: 0,
+          p: 0,
+          wb: 0,
+          kneeRX: -0.105, kneeRY: 0.50, kneeRZ: 0.04,
+          kneeLX:  0.105, kneeLY: 0.50, kneeLZ: 0.04,
+          rLegKneeZ: 0, lLegKneeZ: 0,
+          rLegFwd: 0, rLegBack: 0,
+          lLegFwd: 0, lLegBack: 0,
+          legSplit: 0,
+          skirtFlare: 0,
+          rippleGain: 0,
+          skirtLagX: 0,
+          skirtLagZ: 0
+        };
+
+        var capeState = {
+          breathIn: 0, p: 0, t: 0, wb: 0, footImpact: 0,
+          rArmSw: 0, lArmSw: 0,
+          capeLagX: 0, capeLagZ: 0, capeRightLag: 0, capeLeftLag: 0, capeBounce: 0,
+          spineRz: 0,
+          rShDx: 0, rShDy: 0, rShDz: 0,
+          lShDx: 0, lShDy: 0, lShDz: 0,
+          rTop: new THREE.Vector3(), rMid: new THREE.Vector3(), rCuff: new THREE.Vector3(),
+          lTop: new THREE.Vector3(), lMid: new THREE.Vector3(), lCuff: new THREE.Vector3()
+        };
+
+        function deformArmList(skinList, elbowAnchor, elbowQ, wristAnchor, wristQ, tailFlutter) {
+          for (var si = 0; si < skinList.length; si++) {
+            var item = skinList[si];
+            var pAttr = item.mesh.geometry.attributes.position;
+            var arr = pAttr.array;
+            var rest = item.rest, wE = item.wElbow, wW = item.wWrist;
+            var isTail = (tailFlutter !== 0.0 && si === skinList.length - 1);
+            for (var i = 0; i < pAttr.count; i++) {
+              var i3 = i * 3;
+              _armV.set(rest[i3], rest[i3 + 1], rest[i3 + 2]);
+              var ww = wW[i];
+              if (ww > 0.001) {
+                _armQ.copy(tmpId).slerp(wristQ, ww);
+                _armV.sub(wristAnchor).applyQuaternion(_armQ).add(wristAnchor);
+              }
+              var we = wE[i];
+              if (we > 0.001) {
+                _armQ.copy(tmpId).slerp(elbowQ, we);
+                _armV.sub(elbowAnchor).applyQuaternion(_armQ).add(elbowAnchor);
+              }
+              if (isTail) {
+                var tip = smoothstep(0.84, 0.71, rest[i3 + 1]);
+                _armV.z += tailFlutter * tip;
+                _armV.x -= Math.abs(tailFlutter) * tip * 0.28;
+              }
+              arr[i3] = _armV.x; arr[i3 + 1] = _armV.y; arr[i3 + 2] = _armV.z;
+            }
+            pAttr.needsUpdate = true;
+            item.mesh.geometry.computeVertexNormals();
+          }
+        }
+
+        /* Fuente única de verdad para túnica, escapulares y colisión exacta de cuerdas/reliquias */
+        function applySkirtDeform(rx, ry, rz, st, out) {
+          if (ry >= 1.170) {
+            _skV.set(rx - SPINE_PIVOT.x, ry - SPINE_PIVOT.y, rz - SPINE_PIVOT.z).applyQuaternion(st.spineQ);
+            _skV.x += SPINE_PIVOT.x - PELVIS_PIVOT.x;
+            _skV.y += SPINE_PIVOT.y + st.spineY - PELVIS_PIVOT.y;
+            _skV.z += SPINE_PIVOT.z - PELVIS_PIVOT.z;
+            _skV.applyQuaternion(st.pelvisQ);
+            out.x = _skV.x + PELVIS_PIVOT.x;
+            out.y = _skV.y + PELVIS_PIVOT.y;
+            out.z = _skV.z + PELVIS_PIVOT.z;
+          } else if (ry > 1.045) {
+            var sw = smoothstep(1.045, 1.170, ry);
+            _skQ.copy(tmpId).slerp(st.spineQ, sw);
+            _skV.set(rx - SPINE_PIVOT.x, ry - SPINE_PIVOT.y, rz - SPINE_PIVOT.z).applyQuaternion(_skQ);
+            _skV.x += SPINE_PIVOT.x - PELVIS_PIVOT.x;
+            _skV.y += SPINE_PIVOT.y + st.spineY * sw - PELVIS_PIVOT.y;
+            _skV.z += SPINE_PIVOT.z - PELVIS_PIVOT.z;
+            _skV.applyQuaternion(st.pelvisQ);
+            out.x = _skV.x + PELVIS_PIVOT.x;
+            out.y = _skV.y + PELVIS_PIVOT.y;
+            out.z = _skV.z + PELVIS_PIVOT.z;
+          } else if (ry >= 1.010) {
+            _skV.set(rx - PELVIS_PIVOT.x, ry - PELVIS_PIVOT.y, rz - PELVIS_PIVOT.z).applyQuaternion(st.pelvisQ);
+            out.x = _skV.x + PELVIS_PIVOT.x;
+            out.y = _skV.y + PELVIS_PIVOT.y;
+            out.z = _skV.z + PELVIS_PIVOT.z;
+          } else {
+            var pw = smoothstep(0.30, 1.010, ry);
+            if (pw > 0.001) {
+              _skQ.copy(tmpId).slerp(st.pelvisQ, pw);
+              _skV.set(rx - PELVIS_PIVOT.x, ry - PELVIS_PIVOT.y, rz - PELVIS_PIVOT.z).applyQuaternion(_skQ);
+              _skV.x += PELVIS_PIVOT.x;
+              _skV.y += PELVIS_PIVOT.y;
+              _skV.z += PELVIS_PIVOT.z;
+            } else {
+              _skV.set(rx, ry, rz);
+            }
+            var beltFade = smoothstep(1.010, 0.880, ry);
+            var kneeEnvR = Math.exp(-Math.pow((ry - st.kneeRY) / 0.25, 2.0));
+            var kneeEnvL = Math.exp(-Math.pow((ry - st.kneeLY) / 0.25, 2.0));
+            var hemEnv = safePow(smoothstep(0.84, 0.05, ry), 1.32) * beltFade;
+            var rMask = smoothstep(0.06, -0.17, rx);
+            var lMask = smoothstep(-0.06, 0.17, rx);
+            var frontMask = smoothstep(-0.06, 0.18, rz);
+            var backMask = smoothstep(0.06, -0.18, rz);
+
+            var pushFR = rMask * frontMask * (st.rLegKneeZ * 0.95 * kneeEnvR + st.rLegFwd * 0.88 * hemEnv);
+            var pushFL = lMask * frontMask * (st.lLegKneeZ * 0.95 * kneeEnvL + st.lLegFwd * 0.88 * hemEnv);
+            var pushBR = rMask * backMask * (st.rLegBack * (0.42 * kneeEnvR + 0.65 * hemEnv));
+            var pushBL = lMask * backMask * (st.lLegBack * (0.42 * kneeEnvL + 0.65 * hemEnv));
+
+            var midBand = smoothstep(0.24, 0.0, Math.abs(rx));
+            var midEnv = Math.max(kneeEnvR, kneeEnvL) * beltFade;
+            var rad = Math.hypot(rx, rz) || 1.0;
+            var theta = Math.atan2(rx, rz);
+            var wave = Math.sin(theta * 5.0 - st.p + ry * 7.2) * 0.66 + Math.sin(theta * 9.0 + st.p * 2.0 - ry * 10.5) * 0.34;
+            var rDisp = (st.skirtFlare + wave * st.rippleGain) * hemEnv;
+
+            out.x = _skV.x - rx * 0.24 * st.legSplit * midEnv * midBand + (rx / rad) * rDisp + st.skirtLagX * hemEnv;
+            out.y = _skV.y + (pushFR + pushFL) * 0.12;
+            out.z = _skV.z + (pushFR + pushFL) - (pushBR + pushBL) + (rz / rad) * rDisp + st.skirtLagZ * hemEnv;
+          }
+        }
+
+        function evalLiveSkirtSurfaceAt(px, py, pz, st, outP, outN) {
+          var th = Math.atan2(px, pz);
+          var ry = clamp(py, 0.06, 1.028);
+          evalBeltSurfacePoint(th, ry, _cBase);
+          applySkirtDeform(_cBase.x, _cBase.y, _cBase.z, st, _cPC);
+          var err = Math.atan2(px, pz) - Math.atan2(_cPC.x, _cPC.z);
+          if (err > Math.PI) err -= Math.PI * 2.0;
+          if (err < -Math.PI) err += Math.PI * 2.0;
+          th += err * 0.88;
+
+          evalBeltSurfacePoint(th, ry, _cBase);
+          applySkirtDeform(_cBase.x, _cBase.y, _cBase.z, st, outP);
+          var rO = Math.hypot(outP.x, outP.z) || 1.0;
+          outP.x += (outP.x / rO) * 0.0030;
+          outP.z += (outP.z / rO) * 0.0030;
+
+          evalBeltSurfacePoint(th + 0.035, ry, _cBase);
+          applySkirtDeform(_cBase.x, _cBase.y, _cBase.z, st, _cPT);
+          evalBeltSurfacePoint(th, clamp(ry + 0.035, 0.05, 1.028), _cBase);
+          applySkirtDeform(_cBase.x, _cBase.y, _cBase.z, st, _cPY);
+
+          var t1x = _cPT.x - outP.x, t1y = _cPT.y - outP.y, t1z = _cPT.z - outP.z;
+          var t2x = _cPY.x - outP.x, t2y = _cPY.y - outP.y, t2z = _cPY.z - outP.z;
+          var nx = t1y * t2z - t1z * t2y, ny = t1z * t2x - t1x * t2z, nz = t1x * t2y - t1y * t2x;
+          var nL = Math.hypot(nx, ny, nz) || 1.0;
+          nx /= nL; ny /= nL; nz /= nL;
+          if (nx * outP.x + nz * outP.z < 0.0) { nx = -nx; ny = -ny; nz = -nz; }
+          if (outN) { outN.x = nx; outN.y = ny; outN.z = nz; }
+        }
+
+        function collideNodeWithSkirt(nd, clearance, st, friction) {
+          if (nd.y < 0.06) nd.y = 0.06;
+          if (nd.y > 1.025) return;
+          evalLiveSkirtSurfaceAt(nd.x, nd.y, nd.z, st, _colP, _colN);
+          var dx = nd.x - _colP.x, dy = nd.y - _colP.y, dz = nd.z - _colP.z;
+          var sd = dx * _colN.x + dy * _colN.y + dz * _colN.z;
+          if (sd < clearance) {
+            var push = clearance - sd;
+            nd.x += _colN.x * push; nd.y += _colN.y * push; nd.z += _colN.z * push;
+            var vx = nd.x - nd.px, vy = nd.y - nd.py, vz = nd.z - nd.pz;
+            var vn = vx * _colN.x + vy * _colN.y + vz * _colN.z;
+            if (vn < 0.0) { vx -= _colN.x * vn; vy -= _colN.y * vn; vz -= _colN.z * vn; }
+            var fr = friction !== undefined ? friction : 0.72;
+            nd.px = nd.x - vx * fr; nd.py = nd.y - vy * fr; nd.pz = nd.z - vz * fr;
+          }
+        }
+
+        function softPushFromCapsule(px, py, pz, A, B, rStart, rEnd, clearance, eps, outD) {
+          var abx = B.x - A.x, aby = B.y - A.y, abz = B.z - A.z;
+          var ab2 = abx * abx + aby * aby + abz * abz || 1e-6;
+          var t = clamp(((px - A.x) * abx + (py - A.y) * aby + (pz - A.z) * abz) / ab2, 0.0, 1.0);
+          var cx = A.x + abx * t, cy = A.y + aby * t, cz = A.z + abz * t;
+          var dx = px - cx, dy = py - cy, dz = pz - cz;
+          var d = Math.hypot(dx, dy, dz) || 1e-5;
+          var nx = dx / d, ny = dy / d, nz = dz / d;
+          var rLen = Math.hypot(px, pz) || 1.0;
+          var outCos = (nx * px + nz * pz) / rLen;
+          if (outCos <= 0.0) return 0.0;
+          var outMask = smoothstep(0.0, 0.42, outCos);
+          var pen = lerp(rStart, rEnd, t) + clearance - d;
+          if (pen <= -0.055) return 0.0;
+          var soft = 0.5 * (pen + Math.sqrt(pen * pen + eps * eps)) * smoothstep(-0.055, -0.008, pen) * outMask;
+          outD.x += nx * soft;
+          outD.y += ny * soft * 0.45 + soft * 0.14;
+          outD.z += nz * soft;
+          return soft;
+        }
+
+        function evalCapeDeformPoint(crx, cry, crz, st, out, suppressFine) {
+          var freeW = safePow(smoothstep(1.442, 1.185, cry), 1.24);
+          var midShoulderW = smoothstep(1.442, 1.320, cry) * smoothstep(1.135, 1.245, cry);
+          var cRad = Math.hypot(crx, crz) || 1.0;
+          var cTh = Math.atan2(crx, crz);
+          var rSide = smoothstep(-0.03, -0.22, crx);
+          var lSide = smoothstep( 0.03,  0.22, crx);
+          var shTrackX = (rSide * st.rShDx + lSide * st.lShDx) * midShoulderW;
+          var shTrackY = (rSide * st.rShDy + lSide * st.lShDy) * midShoulderW;
+          var shTrackZ = (rSide * st.rShDz + lSide * st.lShDz) * midShoulderW;
+          var chestMask = Math.max(0.0, crz / cRad);
+          var backMask = Math.max(0.0, -crz / cRad);
+          var breathExp = Math.sin(smoothstep(1.16, 1.44, cry) * Math.PI) * st.breathIn * (0.0052 * chestMask + 0.0036 * backMask + 0.0028);
+
+          var px = crx + (crx / cRad) * breathExp + shTrackX;
+          var py = cry + breathExp * 0.35 + shTrackY + st.capeBounce * freeW;
+          var pz = crz + (crz / cRad) * breathExp + shTrackZ;
+
+          _cPush.x = 0; _cPush.y = 0; _cPush.z = 0;
+          var pR1 = softPushFromCapsule(px, py, pz, st.rTop, st.rMid, 0.062, 0.070, 0.012, 0.022, _cPush);
+          var pR2 = softPushFromCapsule(px, py, pz, st.rMid, st.rCuff, 0.070, 0.088, 0.012, 0.022, _cPush);
+          var pL1 = softPushFromCapsule(px, py, pz, st.lTop, st.lMid, 0.062, 0.070, 0.012, 0.022, _cPush);
+          var pL2 = softPushFromCapsule(px, py, pz, st.lMid, st.lCuff, 0.070, 0.088, 0.012, 0.022, _cPush);
+          var collarLock = smoothstep(1.438, 1.385, cry);
+          px += _cPush.x * collarLock; py += _cPush.y * collarLock; pz += _cPush.z * collarLock;
+
+          var wrinkleAmp = suppressFine ? 0.22 : 1.0;
+          var rStrain = (Math.abs(st.rArmSw) * 0.72 + (pR1 + pR2) * 14.0) * rSide;
+          var lStrain = (Math.abs(st.lArmSw) * 0.65 + (pL1 + pL2) * 14.0) * lSide;
+          var diagR = Math.sin((cry - 1.34) * 58.0 + crz * 32.0) * Math.exp(-Math.pow((cry - 1.28) / 0.10, 2.0)) * 0.0024 * rStrain;
+          var diagL = Math.sin((cry - 1.34) * 58.0 - crz * 32.0) * Math.exp(-Math.pow((cry - 1.28) / 0.10, 2.0)) * 0.0020 * lStrain;
+          var cWave = (Math.sin(cTh * 6.0 - st.p * 1.3 + st.t * 0.85) * 0.0024 + st.footImpact * 0.0040 * Math.sin(cTh * 7.0 + cry * 16.0)) * freeW;
+          var radFine = (diagR + diagL + cWave) * wrinkleAmp;
+
+          var hemLagX = st.capeLagX + rSide * st.capeRightLag - lSide * st.capeLeftLag;
+          var zLagSafe = crz < -0.04 ? Math.min(0.003, st.capeLagZ) : st.capeLagZ;
+          out.x = px + (crx / cRad) * radFine + hemLagX * freeW;
+          out.y = py;
+          out.z = pz + (crz / cRad) * radFine + zLagSafe * freeW;
+        }
+
+        function deformSleeve(sleeveGroup, anchor, shPivotPos, shQuat, cuffLag, elbowSide, isRight) {
+          var ud = sleeveGroup.userData;
+          var posAttr = ud.mesh.geometry.attributes.position;
+          var arr = posAttr.array, rest = ud.rest, vw = ud.vWeights, ths = ud.thetas;
+          var dx = shPivotPos.x - anchor.x, dy = shPivotPos.y - anchor.y, dz = shPivotPos.z - anchor.z;
+          for (var i = 0; i < posAttr.count; i++) {
+            var i3 = i * 3, v = vw[i];
+            var sw = lerp(0.18, 1.0, smoothstep(0.0, 0.72, v));
+            _slQ.copy(tmpId).slerp(shQuat, sw);
+            _slV.set(rest[i3] - anchor.x, rest[i3 + 1] - anchor.y, rest[i3 + 2] - anchor.z).applyQuaternion(_slQ);
+            _slV.x += anchor.x + dx * sw; _slV.y += anchor.y + dy * sw; _slV.z += anchor.z + dz * sw;
+            var innerMask = isRight ? smoothstep(0.0, 0.08, rest[i3] + 0.19) : smoothstep(0.0, -0.08, rest[i3] - 0.19);
+            _slV.x += elbowSide * innerMask * smoothstep(0.55, 0.05, v) * 0.010;
+            var cEnv = smoothstep(0.58, 1.0, v);
+            _slV.z += cuffLag * cEnv * (0.65 + 0.35 * Math.sin(ths[i] * 2.0));
+            _slV.y += Math.abs(cuffLag) * cEnv * 0.18;
+            arr[i3] = _slV.x; arr[i3 + 1] = _slV.y; arr[i3 + 2] = _slV.z;
+          }
+          posAttr.needsUpdate = true;
+          ud.mesh.geometry.computeVertexNormals();
+          weldSeamNormals(ud.mesh.geometry, ud.rSegs, ud.tSegs);
+
+          function mapPt(src, v, dst) {
+            var sw = lerp(0.18, 1.0, smoothstep(0.0, 0.72, v));
+            _slQ.copy(tmpId).slerp(shQuat, sw);
+            dst.copy(src).sub(anchor).applyQuaternion(_slQ);
+            dst.x += anchor.x + dx * sw; dst.y += anchor.y + dy * sw; dst.z += anchor.z + dz * sw;
+          }
+          var outTop = isRight ? capeState.rTop : capeState.lTop;
+          var outMid = isRight ? capeState.rMid : capeState.lMid;
+          var outCuff = isRight ? capeState.rCuff : capeState.lCuff;
+          mapPt(ud.ptTop, 0.02, outTop);
+          mapPt(ud.ptMid, 0.50, outMid);
+          mapPt(ud.ptCuff, 0.96, outCuff);
+          outCuff.z += cuffLag * 0.65;
+          tmpV.copy(outCuff).sub(outMid).normalize();
+          ud.darkPlug.position.copy(outCuff);
+          ud.darkPlug.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tmpV);
+        }
+
+        function resetAndDrapeAllRopes(st) {
+          function drape(chain, restAnchor, outX, outZ) {
+            _ancV.copy(restAnchor).sub(PELVIS_PIVOT).applyQuaternion(st.pelvisQ).add(PELVIS_PIVOT);
+            var nodes = chain.nodes;
+            nodes[0].x = nodes[0].px = _ancV.x; nodes[0].y = nodes[0].py = _ancV.y; nodes[0].z = nodes[0].pz = _ancV.z;
+            for (var i = 1; i < nodes.length; i++) {
+              var nd = nodes[i], pr = nodes[i - 1];
+              nd.x = pr.x + outX * 0.015; nd.y = pr.y - chain.segLens[i - 1]; nd.z = pr.z + outZ * 0.015;
+              collideNodeWithSkirt(nd, nd.r, st, 0.0);
+              nd.px = nd.x; nd.py = nd.y; nd.pz = nd.z;
+            }
+            for (var it = 0; it < 20; it++) {
+              for (var k = 0; k < nodes.length - 1; k++) {
+                var a = nodes[k], b = nodes[k + 1], sl = chain.segLens[k];
+                var dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+                var d = Math.hypot(dx, dy, dz) || 1e-5, diff = (d - sl) / d;
+                if (k === 0) { b.x -= dx * diff; b.y -= dy * diff; b.z -= dz * diff; }
+                else { a.x += dx * diff * 0.5; a.y += dy * diff * 0.5; a.z += dz * diff * 0.5; b.x -= dx * diff * 0.5; b.y -= dy * diff * 0.5; b.z -= dz * diff * 0.5; }
+              }
+              for (var c = 1; c < nodes.length; c++) collideNodeWithSkirt(nodes[c], nodes[c].r, st, 0.0);
+            }
+            for (var z = 0; z < nodes.length; z++) { nodes[z].px = nodes[z].x; nodes[z].py = nodes[z].y; nodes[z].pz = nodes[z].z; }
+          }
+          cordRef.tails.forEach(function (tr) { drape(tr.chain, tr.restAnchor, 0.0, 0.65); });
+          occultRef.relics.forEach(function (rel) { drape(rel.chain, rel.restAnchor, rel.outward.x, rel.outward.z); });
+        }
+
+        function integrateRopeChain(chain, anchorWL, drag, accX, accY, accZ, windX, windZ, sdt, st, legBumpFn) {
+          var nodes = chain.nodes, nLen = nodes.length;
+          nodes[0].x = nodes[0].px = anchorWL.x; nodes[0].y = nodes[0].py = anchorWL.y; nodes[0].z = nodes[0].pz = anchorWL.z;
+          var dt2 = sdt * sdt;
+          for (var i = 1; i < nLen; i++) {
+            var nd = nodes[i];
+            var vx = clamp((nd.x - nd.px) * drag, -0.025, 0.025);
+            var vy = clamp((nd.y - nd.py) * drag, -0.025, 0.025);
+            var vz = clamp((nd.z - nd.pz) * drag, -0.025, 0.025);
+            nd.px = nd.x; nd.py = nd.y; nd.pz = nd.z;
+            nd.x += vx + (windX - accX) * dt2;
+            nd.y += vy + (-9.81 - accY) * dt2;
+            nd.z += vz + (windZ - accZ) * dt2;
+            if (legBumpFn) legBumpFn(nd);
+          }
+          for (var iter = 0; iter < 4; iter++) {
+            for (var k = 0; k < nLen - 1; k++) {
+              var a = nodes[k], b = nodes[k + 1], sl = chain.segLens[k];
+              var dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+              var d = Math.hypot(dx, dy, dz) || 1e-5, diff = (d - sl) / d;
+              if (k === 0) { b.x -= dx * diff; b.y -= dy * diff; b.z -= dz * diff; }
+              else { a.x += dx * diff * 0.45; a.y += dy * diff * 0.45; a.z += dz * diff * 0.45; b.x -= dx * diff * 0.55; b.y -= dy * diff * 0.55; b.z -= dz * diff * 0.55; }
+            }
+            for (var c = 1; c < nLen; c++) collideNodeWithSkirt(nodes[c], nodes[c].r, st, 0.74);
+            for (var m = 0; m < nLen - 1; m++) {
+              var na = nodes[m], nb = nodes[m + 1];
+              var mr = Math.max(na.r, nb.r) * 0.92;
+              _midPt.x = (na.x + nb.x) * 0.5; _midPt.y = (na.y + nb.y) * 0.5; _midPt.z = (na.z + nb.z) * 0.5;
+              _midPt.px = _midPt.x; _midPt.py = _midPt.y; _midPt.pz = _midPt.z;
+              var ox = _midPt.x, oy = _midPt.y, oz = _midPt.z;
+              collideNodeWithSkirt(_midPt, mr, st, 0.85);
+              var px = _midPt.x - ox, py = _midPt.y - oy, pz = _midPt.z - oz;
+              if (px * px + py * py + pz * pz > 1e-8) {
+                if (m > 0) { na.x += px * 0.5; na.y += py * 0.5; na.z += pz * 0.5; }
+                nb.x += px * (m > 0 ? 0.5 : 1.0); nb.y += py * (m > 0 ? 0.5 : 1.0); nb.z += pz * (m > 0 ? 0.5 : 1.0);
+              }
+            }
+          }
+        }
+
+        function setAnimMode(mode) {
+          anim.mode = mode;
+          btnIdle.classList.toggle('active', mode === 'idle');
+          btnWalk.classList.toggle('active', mode === 'walk');
+          btnIdle.setAttribute('aria-pressed', mode === 'idle' ? 'true' : 'false');
+          btnWalk.setAttribute('aria-pressed', mode === 'walk' ? 'true' : 'false');
+        }
+        btnIdle.addEventListener('click', function () { setAnimMode('idle'); });
+        btnWalk.addEventListener('click', function () { setAnimMode('walk'); });
+        window.addEventListener('keydown', function (e) {
+          if (e.code === 'Space' || e.key === ' ') {
+            e.preventDefault();
+            setAnimMode(anim.mode === 'idle' ? 'walk' : 'idle');
+          }
+        });
+
+        /* Estado inicial: cuerdas y reliquias drapeadas perfectamente desde el fotograma 0 */
+        skirtState.pelvisQ.identity();
+        skirtState.spineQ.identity();
+        resetAndDrapeAllRopes(skirtState);
+
+        var lastTime = performance.now();
+        var startTime = lastTime;
+
+        function animate() {
+          requestAnimationFrame(animate);
+          var now = performance.now();
+          var dt = Math.min(0.05, Math.max(0.001, (now - lastTime) * 0.001));
+          var t = (now - startTime) * 0.001;
+          lastTime = now;
+
+          var targetWB = anim.mode === 'walk' ? 1.0 : 0.0;
+          anim.walkBlend = lerp(anim.walkBlend, targetWB, 1.0 - Math.exp(-dt * 4.5));
+          var wb = anim.walkBlend;
+          var idleW = 1.0 - wb;
+
+          if (wb > 0.001) {
+            anim.gaitPhase += dt * (2.0 * Math.PI * 0.88) * (0.35 + 0.65 * wb);
+          }
+          var p = anim.gaitPhase;
+
+          /* Detección de impacto de talón para inercia secundaria realista */
+          var curSin = Math.sin(p);
+          if (wb > 0.25 && ((anim.prevSin < 0 && curSin >= 0) || (anim.prevSin > 0 && curSin <= 0))) {
+            anim.footImpact = Math.max(anim.footImpact, 0.82 * wb);
+          }
+          anim.prevSin = curSin;
+          anim.footImpact *= Math.exp(-dt * 9.5);
+
+          /* --- 1. MARCHA, PELVIS, COLUMNA Y RESPIRACIÓN --- */
+          var breathPhase = Math.sin(t * 1.15);
+          var breathIn = breathPhase * 0.5 + 0.5;
+          var gaitR = evalLegGait(p, 0.205 * wb);
+          var gaitL = evalLegGait(p + Math.PI, 0.205 * wb);
+          var rFootZ = gaitR.z, lFootZ = gaitL.z;
+
+          var comX = Math.sin(t * 0.48) * 0.008 * idleW + Math.sin(p) * 0.022 * wb;
+          var comY = Math.sin(t * 1.15) * 0.004 * idleW + Math.abs(Math.sin(p)) * 0.028 * wb - 0.010 * anim.footImpact;
+          var comZ = Math.cos(t * 0.36) * 0.004 * idleW + Math.sin(2.0 * p) * 0.010 * wb;
+
+          var pVelX = (comX - anim.prevPelvisX) / dt;
+          var pVelY = (comY - anim.prevPelvisY) / dt;
+          var pVelZ = (comZ - anim.prevPelvisZ) / dt;
+          var pAccX = clamp((pVelX - anim.prevVelX) / dt, -6.0, 6.0);
+          var pAccY = clamp((pVelY - anim.prevVelY) / dt, -6.0, 6.0);
+          var pAccZ = clamp((pVelZ - anim.prevVelZ) / dt, -6.0, 6.0);
+          anim.prevVelX = pVelX; anim.prevVelY = pVelY; anim.prevVelZ = pVelZ;
+          anim.prevPelvisX = comX; anim.prevPelvisY = comY; anim.prevPelvisZ = comZ;
+
+          monk.position.set(comX, comY, comZ);
+
+          bootRight.position.set(-0.105, Math.max(0.0, gaitR.y - comY), rFootZ);
+          bootRight.rotation.x = gaitR.pitch;
+          bootLeft.position.set(0.105, Math.max(0.0, gaitL.y - comY), lFootZ);
+          bootLeft.rotation.x = gaitL.pitch;
+
+          solveKneeIK(-0.105, 0.94, 0.0, -0.105, bootRight.position.y + 0.09, rFootZ, 0.45, 0.44, tmpKneeR);
+          solveKneeIK( 0.105, 0.94, 0.0,  0.105, bootLeft.position.y + 0.09,  lFootZ, 0.45, 0.44, tmpKneeL);
+
+          var pelvisRx = 0.012 * breathIn * idleW + 0.036 * wb + Math.sin(2.0 * p) * 0.014 * wb;
+          var pelvisRy = Math.sin(t * 0.42) * 0.018 * idleW + Math.cos(p) * 0.088 * wb;
+          var pelvisRz = Math.sin(p) * 0.036 * wb;
+          tmpEul.set(pelvisRx, pelvisRy, pelvisRz);
+          tmpPelvisQ.setFromEuler(tmpEul);
+          pelvisPivot.quaternion.copy(tmpPelvisQ);
+
+          var leanTarget = 0.050 * wb + 0.025 * anim.footImpact;
+          var spineRx = stepSpring1D(anim.leanImpulse, leanTarget, 26.0, 5.2, dt) + 0.022 * breathPhase * idleW;
+          var spineRy = -pelvisRy * 1.15 + Math.sin(t * 0.34) * 0.014 * idleW;
+          var spineRz = -pelvisRz * 0.72 + Math.cos(t * 0.48) * 0.008 * idleW;
+          var spineY = breathIn * 0.006 * idleW + Math.sin(2.0 * p) * 0.004 * wb;
+          tmpEul.set(spineRx, spineRy, spineRz);
+          tmpSpineQ.setFromEuler(tmpEul);
+          upperBody.position.set(SPINE_PIVOT.x, SPINE_PIVOT.y + spineY, SPINE_PIVOT.z);
+          upperBody.quaternion.copy(tmpSpineQ);
+
+          /* --- 2. CABEZA SINIESTRA (LEVES MIRADAS INQUIETANTES + CONTRA-ESTABILIZACIÓN) --- */
+          var hYawT = -spineRy * 0.45 + Math.sin(t * 0.41) * 0.08 * idleW + Math.sin(t * 0.93) * 0.03 * idleW;
+          var hPitchT = 0.055 * idleW + 0.075 * wb + Math.sin(t * 0.58) * 0.025 * idleW;
+          var hRollT = Math.sin(t * 0.33) * 0.042 * idleW - spineRz * 0.45;
+          neckPivot.rotation.set(
+            stepSpring1D(anim.headPitch, hPitchT, 18.0, 4.4, dt),
+            stepSpring1D(anim.headYaw, hYawT, 16.0, 4.2, dt),
+            stepSpring1D(anim.headRoll, hRollT, 16.0, 4.0, dt)
+          );
+
+          /* --- 3. HOMBROS, BRAZOS CONTINUOS, MANOS Y MANGAS --- */
+          var rArmSw = -Math.cos(p) * 0.24 * wb;
+          rightShoulderPivot.position.set(rightShoulderAnchor.x, rightShoulderAnchor.y + breathIn * 0.005, rightShoulderAnchor.z);
+          rightShoulderPivot.rotation.set(rArmSw + 0.02 * breathIn, 0.04 * idleW, -0.025 * breathIn - 0.02 * Math.abs(rArmSw));
+
+          var rElbowPitch = -0.06 * wb + Math.min(0.0, rArmSw) * 0.55 - 0.015 * breathIn;
+          var rWristLagVal = stepSpring1D(anim.rWristLag, -rArmSw * 0.35 - anim.footImpact * 0.06, 30.0, 5.2, dt);
+          var tailFlutter = Math.sin(t * 1.9) * 0.009 + Math.sin(p) * 0.024 * wb;
+          tmpEul.set(rElbowPitch, 0.0, 0.0); tmpQ1.setFromEuler(tmpEul);
+          tmpEul.set(rWristLagVal, 0.0, Math.sin(t * 0.8) * 0.012); tmpQ2.setFromEuler(tmpEul);
+          deformArmList(rArmSkinList, rightElbowAnchor, tmpQ1, rightWristAnchor, tmpQ2, tailFlutter);
+          rHandBuilt.hand.position.copy(rHandBuilt.restHandPos).sub(rightElbowAnchor).applyQuaternion(tmpQ1).add(rightElbowAnchor);
+          rHandBuilt.hand.quaternion.copy(tmpQ1).multiply(tmpQ2).multiply(rHandBuilt.restHandQuat);
+
+          leftShoulderPivot.position.set(leftShoulderAnchor.x, leftShoulderAnchor.y + breathIn * 0.005, leftShoulderAnchor.z);
+          leftShoulderPivot.rotation.set(-Math.cos(p) * 0.055 * wb + 0.015 * breathPhase * idleW, -0.02, 0.018 * breathIn);
+
+          var lElbowPitch = 0.018 * breathIn * idleW + (-0.042 * Math.sin(2.0 * p - 0.35) + 0.025 * Math.cos(p)) * wb;
+          var lWristLagVal = stepSpring1D(anim.lWristLag, -lElbowPitch * 0.32 - anim.footImpact * 0.025, 36.0, 5.8, dt);
+          tmpEul.set(lElbowPitch, 0.0, 0.0); tmpQ1.setFromEuler(tmpEul);
+          tmpEul.set(lWristLagVal, 0.0, Math.sin(t * 0.95) * 0.008 * idleW); tmpQ2.setFromEuler(tmpEul);
+          deformArmList(lArmSkinList, leftElbowAnchor, tmpQ1, leftWristAnchor, tmpQ2, 0.0);
+          lHandBuilt.hand.position.copy(lHandBuilt.restHandPos).sub(leftElbowAnchor).applyQuaternion(tmpQ1).add(leftElbowAnchor);
+          lHandBuilt.hand.quaternion.copy(tmpQ1).multiply(tmpQ2).multiply(lHandBuilt.restHandQuat);
+
+          var rCuffLagVal = stepSpring1D(anim.rCuffLag, -rArmSw * 0.022 + anim.footImpact * 0.008, 34.0, 5.4, dt);
+          var lCuffLagVal = stepSpring1D(anim.lCuffLag, -Math.cos(p) * 0.010 * wb - anim.footImpact * 0.005, 34.0, 5.4, dt);
+          deformSleeve(rightSleeve, rightShoulderAnchor, rightShoulderPivot.position, rightShoulderPivot.quaternion, rCuffLagVal, -1.0, true);
+          deformSleeve(leftSleeve, leftShoulderAnchor, leftShoulderPivot.position, leftShoulderPivot.quaternion, lCuffLagVal, 1.0, false);
+
+          /* --- 4. DINÁMICA DE TELAS (FALDA + ESCLAVINA + PENTAGRAMA + CAPUCHA) --- */
+          var windX = Math.sin(t * 0.78) * 0.0055 + Math.sin(t * 1.92) * 0.0022;
+          var windZ = Math.cos(t * 0.66) * 0.0055 + Math.sin(t * 1.72) * 0.0022;
+
+          var skirtLagX = stepSpring1D(anim.skirtLagX, -pVelX * 0.16 + windX * (0.8 + wb * 0.8), 24.0, 4.4, dt);
+          var skirtLagZ = stepSpring1D(anim.skirtLagZ, -0.026 * wb - pVelZ * 0.18 + windZ * (0.8 + wb * 0.9), 22.0, 4.2, dt);
+          var skirtFlare = stepSpring1D(anim.skirtFlare, 0.016 * wb + anim.footImpact * 0.032, 34.0, 5.2, dt);
+
+          var capeLagX = stepSpring1D(anim.capeLagX, -pVelX * 0.18 - spineRz * 0.10 + windX * 0.55, 32.0, 5.2, dt);
+          var capeLagZ = stepSpring1D(anim.capeLagZ, -0.014 * wb - pVelZ * 0.14 - Math.sin(2.0 * p) * 0.009 * wb + windZ * 0.45, 30.0, 5.0, dt);
+          var capeRightLag = stepSpring1D(anim.capeRightLag, Math.abs(rArmSw) * 0.006 - rArmSw * 0.004, 28.0, 4.8, dt);
+          var capeLeftLag = stepSpring1D(anim.capeLeftLag, Math.abs(Math.cos(p)) * 0.004 * wb, 28.0, 4.8, dt);
+          var capeBounce = stepSpring1D(anim.capeBounce, -pVelY * 0.075 + anim.footImpact * 0.016, 46.0, 6.4, dt);
+
+          var hoodLagX = stepSpring1D(anim.hoodLagX, -pVelX * 0.16 + windX * 1.05 - spineRz * 0.08, 28.0, 4.5, dt);
+          var hoodLagZ = stepSpring1D(anim.hoodLagZ, -0.010 * wb + Math.sin(2.0 * p - 0.5) * 0.011 * wb + windZ * 0.9, 26.0, 4.2, dt);
+
+          skirtState.pelvisQ.copy(tmpPelvisQ);
+          skirtState.spineQ.copy(tmpSpineQ);
+          skirtState.spineY = spineY;
+          skirtState.p = p;
+          skirtState.wb = wb;
+          skirtState.kneeRX = tmpKneeR.x; skirtState.kneeRY = tmpKneeR.y; skirtState.kneeRZ = tmpKneeR.z;
+          skirtState.kneeLX = tmpKneeL.x; skirtState.kneeLY = tmpKneeL.y; skirtState.kneeLZ = tmpKneeL.z;
+          skirtState.rLegKneeZ = Math.max(0.0, tmpKneeR.z - 0.130) * wb;
+          skirtState.lLegKneeZ = Math.max(0.0, tmpKneeL.z - 0.130) * wb;
+          skirtState.rLegFwd = Math.max(0.0, rFootZ); skirtState.rLegBack = Math.max(0.0, -rFootZ);
+          skirtState.lLegFwd = Math.max(0.0, lFootZ); skirtState.lLegBack = Math.max(0.0, -lFootZ);
+          skirtState.legSplit = Math.abs(rFootZ - lFootZ);
+          skirtState.skirtFlare = skirtFlare;
+          skirtState.rippleGain = 0.0024 * idleW + 0.0078 * wb + anim.footImpact * 0.0078;
+          skirtState.skirtLagX = skirtLagX;
+          skirtState.skirtLagZ = skirtLagZ;
+
+          for (var li = 0; li < robeDeformList.length; li++) {
+            var rec = robeDeformList[li];
+            var rPos = rec.mesh.geometry.attributes.position;
+            var rArr = rPos.array, rRest = rec.rest;
+            for (var i = 0; i < rPos.count; i++) {
+              var i3 = i * 3;
+              applySkirtDeform(rRest[i3], rRest[i3 + 1], rRest[i3 + 2], skirtState, _dOut);
+              rArr[i3] = _dOut.x; rArr[i3 + 1] = _dOut.y; rArr[i3 + 2] = _dOut.z;
+            }
+            rPos.needsUpdate = true;
+            if (rec.updateNormals) rec.mesh.geometry.computeVertexNormals();
+          }
+
+          capeState.breathIn = breathIn; capeState.p = p; capeState.t = t; capeState.wb = wb;
+          capeState.footImpact = anim.footImpact;
+          capeState.rArmSw = rArmSw; capeState.lArmSw = Math.cos(p + Math.PI) * wb * 0.45;
+          capeState.capeLagX = capeLagX; capeState.capeLagZ = capeLagZ;
+          capeState.capeRightLag = capeRightLag; capeState.capeLeftLag = capeLeftLag;
+          capeState.capeBounce = capeBounce; capeState.spineRz = spineRz;
+          capeState.rShDx = rightShoulderPivot.position.x - rightShoulderAnchor.x;
+          capeState.rShDy = (rightShoulderPivot.position.y - rightShoulderAnchor.y) * 0.9;
+          capeState.rShDz = rArmSw * 0.012;
+          capeState.lShDx = leftShoulderPivot.position.x - leftShoulderAnchor.x;
+          capeState.lShDy = (leftShoulderPivot.position.y - leftShoulderAnchor.y) * 0.9;
+          capeState.lShDz = -Math.cos(p) * 0.008 * wb;
+
+          var cUD = capeGroup.userData;
+          var oPos = cUD.outerMesh.geometry.attributes.position;
+          var oArr = oPos.array;
+          var oRest = cUD.outerRest || (cUD.outerRest = new Float32Array(oArr));
+          for (var oi = 0; oi < oPos.count; oi++) {
+            var o3 = oi * 3;
+            evalCapeDeformPoint(oRest[o3], oRest[o3 + 1], oRest[o3 + 2], capeState, _dOut, false);
+            oArr[o3] = _dOut.x; oArr[o3 + 1] = _dOut.y; oArr[o3 + 2] = _dOut.z;
+          }
+          oPos.needsUpdate = true;
+          cUD.outerMesh.geometry.computeVertexNormals();
+          weldSeamNormals(cUD.outerMesh.geometry, cUD.uSegs, cUD.vSegs);
+
+          var lPos = cUD.liningMesh.geometry.attributes.position;
+          var lArr = lPos.array, lRef = cUD.liningRef;
+          for (var lli = 0; lli < lPos.count; lli++) {
+            var l3 = lli * 3;
+            evalCapeDeformPoint(lRef[l3], lRef[l3 + 1], lRef[l3 + 2], capeState, _dOut, false);
+            var lr = Math.hypot(_dOut.x, _dOut.z) || 1.0;
+            lArr[l3] = _dOut.x - (_dOut.x / lr) * 0.0075;
+            lArr[l3 + 1] = _dOut.y;
+            lArr[l3 + 2] = _dOut.z - (_dOut.z / lr) * 0.0075;
+          }
+          lPos.needsUpdate = true;
+
+          var lpPos = cUD.lipMesh.geometry.attributes.position;
+          var lpArr = lpPos.array, lpRef = cUD.lipRef, lpOff = cUD.lipOff;
+          for (var lpi = 0; lpi < lpPos.count; lpi++) {
+            var p3 = lpi * 3, p2 = lpi * 2;
+            evalCapeDeformPoint(lpRef[p3], lpRef[p3 + 1], lpRef[p3 + 2], capeState, _dOut, false);
+            var pr = Math.hypot(_dOut.x, _dOut.z) || 1.0;
+            lpArr[p3] = _dOut.x + (_dOut.x / pr) * lpOff[p2];
+            lpArr[p3 + 1] = _dOut.y + lpOff[p2 + 1];
+            lpArr[p3 + 2] = _dOut.z + (_dOut.z / pr) * lpOff[p2];
+          }
+          lpPos.needsUpdate = true;
+
+          var sgUD = occultRef.backSigilMesh.userData;
+          var sgPos = occultRef.backSigilMesh.geometry.attributes.position;
+          var sgArr = sgPos.array;
+          var sC = { x: 0, y: 0, z: 0 }, sU = { x: 0, y: 0, z: 0 }, sV = { x: 0, y: 0, z: 0 };
+          for (var sgi = 0; sgi < sgPos.count; sgi++) {
+            var s3 = sgi * 3;
+            evalCapeDeformPoint(sgUD.refC[s3], sgUD.refC[s3 + 1], sgUD.refC[s3 + 2], capeState, sC, true);
+            evalCapeDeformPoint(sgUD.refU[s3], sgUD.refU[s3 + 1], sgUD.refU[s3 + 2], capeState, sU, true);
+            evalCapeDeformPoint(sgUD.refV[s3], sgUD.refV[s3 + 1], sgUD.refV[s3 + 2], capeState, sV, true);
+            var tux = sU.x - sC.x, tuy = sU.y - sC.y, tuz = sU.z - sC.z;
+            var tvx = sV.x - sC.x, tvy = sV.y - sC.y, tvz = sV.z - sC.z;
+            var snx = tuy * tvz - tuz * tvy, sny = tuz * tvx - tux * tvz, snz = tux * tvy - tuy * tvx;
+            var sLen = Math.hypot(snx, sny, snz) || 1.0;
+            snx /= sLen; sny /= sLen; snz /= sLen;
+            if (snz > 0.0) { snx = -snx; sny = -sny; snz = -snz; }
+            sgArr[s3] = sC.x + snx * 0.0038;
+            sgArr[s3 + 1] = sC.y + sny * 0.0038;
+            sgArr[s3 + 2] = sC.z + snz * 0.0038;
+          }
+          sgPos.needsUpdate = true;
+          occultRef.backSigilMesh.geometry.computeVertexNormals();
+
+          /* Balanceo inercial solo en la punta alta de la capucha */
+          var hPos = hoodDeformRec.mesh.geometry.attributes.position;
+          var hArr = hPos.array, hRest = hoodDeformRec.rest;
+          for (var hi = 0; hi < hPos.count; hi++) {
+            var h3 = hi * 3;
+            var tipW = safePow(smoothstep(1.70, 1.97, hRest[h3 + 1]), 1.85);
+            hArr[h3]     = hRest[h3]     + hoodLagX * tipW;
+            hArr[h3 + 1] = hRest[h3 + 1];
+            hArr[h3 + 2] = hRest[h3 + 2] + hoodLagZ * tipW;
+          }
+          hPos.needsUpdate = true;
+          hoodDeformRec.mesh.geometry.computeVertexNormals();
+
+          /* --- 5. SIMULACIÓN VERLET MULTI-SEGMENTO DE CORDONES Y RELIQUIAS --- */
+          var substeps = 3, sdt = dt / substeps;
+          var breezeX = Math.sin(t * 0.92) * 0.14 + Math.sin(t * 2.15) * 0.07;
+          var breezeZ = Math.cos(t * 0.77) * 0.12 + Math.sin(t * 1.88) * 0.08;
+          var walkWindZ = -0.34 * wb - anim.footImpact * 0.35;
+
+          for (var ss = 0; ss < substeps; ss++) {
+            cordRef.tails.forEach(function (tr, idx) {
+              _ancV.copy(tr.restAnchor).sub(PELVIS_PIVOT).applyQuaternion(tmpPelvisQ).add(PELVIS_PIVOT);
+              var lwX = breezeX * (0.9 + idx * 0.25) - Math.sin(p + tr.phaseOff) * 0.24 * wb;
+              var lwZ = breezeZ + walkWindZ - Math.cos(p + tr.phaseOff) * 0.18 * wb;
+              integrateRopeChain(tr.chain, _ancV, tr.drag, pAccX * 0.85, pAccY * 0.8, pAccZ * 0.85, lwX, lwZ, sdt, skirtState, function (nd) {
+                if (nd.y < 0.92 && nd.z > 0.04 && nd.x < 0.12) {
+                  var kick = (skirtState.rLegFwd * 0.55 + skirtState.rLegKneeZ * 0.85) * smoothstep(0.95, 0.50, nd.y);
+                  if (kick > 0.001) nd.z += kick * 0.015;
+                }
+              });
+            });
+
+            if (cordRef.tails.length === 2) {
+              var nA = cordRef.tails[0].chain.nodes, nB = cordRef.tails[1].chain.nodes;
+              for (var ci = 1; ci < nA.length; ci++) {
+                var dx = nB[ci].x - nA[ci].x, dz = nB[ci].z - nA[ci].z;
+                var dd = Math.hypot(dx, nB[ci].y - nA[ci].y, dz) || 1e-5;
+                if (dd < 0.021) {
+                  var push = (0.021 - dd) * 0.5 / dd;
+                  nA[ci].x -= dx * push; nA[ci].z -= dz * push;
+                  nB[ci].x += dx * push; nB[ci].z += dz * push;
+                }
+              }
+            }
+
+            occultRef.relics.forEach(function (rel, idx) {
+              _ancV.copy(rel.restAnchor).sub(PELVIS_PIVOT).applyQuaternion(tmpPelvisQ).add(PELVIS_PIVOT);
+              var footKick = anim.footImpact * 0.52 * rel.gain;
+              var rWindX = breezeX * rel.airScale + rel.outward.x * footKick + Math.sin(t * 1.1 + idx * 1.7) * 0.16 * rel.airScale;
+              var rWindZ = breezeZ * rel.airScale + walkWindZ * rel.airScale + rel.outward.z * footKick;
+              integrateRopeChain(rel.chain, _ancV, rel.drag, pAccX * 0.9, pAccY * 0.85, pAccZ * 0.9, rWindX, rWindZ, sdt, skirtState, null);
+            });
+          }
+
+          cordRef.tails.forEach(function (tr) {
+            computeChainFrames(tr.chain, 0.0, 1.0);
+            updateDynamicCordMesh(tr.cordMesh, tr.chain);
+            tr.knotMeshes.forEach(function (km) {
+              sampleVerletChain(tr.chain, km.t, tr.chain.nodes.length - 1, _cordSampleP, _cordSampleF);
+              km.group.position.set(_cordSampleP.x, _cordSampleP.y, _cordSampleP.z);
+              _relRight.set(_cordSampleF.nx, _cordSampleF.ny, _cordSampleF.nz);
+              _relUp.set(-_cordSampleF.tx, -_cordSampleF.ty, -_cordSampleF.tz);
+              _relFwd.set(_cordSampleF.bx, _cordSampleF.by, _cordSampleF.bz);
+              _relBasis.makeBasis(_relRight, _relUp, _relFwd);
+              km.group.quaternion.setFromRotationMatrix(_relBasis);
+            });
+            var lastN = tr.chain.nodes[tr.chain.nodes.length - 1];
+            tr.tasselGroup.position.set(lastN.x, lastN.y, lastN.z);
+            _relRight.set(lastN.nx, lastN.ny, lastN.nz);
+            _relUp.set(-lastN.tx, -lastN.ty, -lastN.tz);
+            _relFwd.set(lastN.bx, lastN.by, lastN.bz);
+            _relBasis.makeBasis(_relRight, _relUp, _relFwd);
+            tr.tasselGroup.quaternion.setFromRotationMatrix(_relBasis);
+            var tipSpd = Math.min(1.0, Math.hypot(lastN.x - lastN.px, lastN.z - lastN.pz) * 90.0);
+            tr.tasselFibers.forEach(function (fb) {
+              var flutter = Math.sin(t * 6.0 + fb.fa) * (0.04 + tipSpd * 0.14);
+              fb.mesh.rotation.set(fb.baseRx + flutter, 0, fb.baseRz + flutter * 0.6);
+            });
+          });
+
+          occultRef.relics.forEach(function (rel, idx) {
+            var cEnd = rel.cordNodes - 1;
+            computeChainFrames(rel.chain, rel.outward.x, rel.outward.z);
+            updateDynamicCordMesh(rel.cordMesh, rel.chain, cEnd);
+            var topN = rel.chain.nodes[cEnd];
+            var botN = rel.chain.nodes[rel.chain.nodes.length - 1];
+            rel.relicGroup.position.set(topN.x, topN.y, topN.z);
+            _relUp.set(topN.x - botN.x, topN.y - botN.y, topN.z - botN.z).normalize();
+            evalLiveSkirtSurfaceAt(botN.x, botN.y, botN.z, skirtState, _relTmpP, _relTmpN);
+            var tw = stepSpring1D(rel.twistSpring, Math.sin(p + idx * 1.4) * rel.twistMax * wb + Math.sin(t * 1.1 + idx) * rel.twistMax * 0.25, 22.0, 4.2, dt);
+            _relFwd.set(_relTmpN.x, _relTmpN.y * 0.85, _relTmpN.z).normalize();
+            tmpQ1.setFromAxisAngle(_relUp, tw);
+            _relFwd.applyQuaternion(tmpQ1);
+            _relRight.crossVectors(_relUp, _relFwd);
+            if (_relRight.lengthSq() < 1e-5) _relRight.set(1, 0, 0);
+            _relRight.normalize();
+            _relFwd.crossVectors(_relRight, _relUp).normalize();
+            _relBasis.makeBasis(_relRight, _relUp, _relFwd);
+            rel.relicGroup.quaternion.setFromRotationMatrix(_relBasis);
+          });
+
+          /* --- 6. ACTUALIZACIÓN MUNDIAL Y DOBLE PÉNDULO DEL ROSARIO --- */
+          monk.updateMatrixWorld(true);
+          _pinchWorld.copy(lHandBuilt.pinchLocal);
+          lHandBuilt.hand.localToWorld(_pinchWorld);
+          rosary.topPivot.position.copy(_pinchWorld);
+
+          var rosTargetZ = -pAccX * 0.08 + windX * 1.8 - spineRz * 0.65;
+          var rosTargetX =  pAccZ * 0.08 - 0.14 * wb + windZ * 1.8 + anim.footImpact * 0.16;
+          var rtX = stepSpring1D(anim.rosTopX, rosTargetX, 18.0, 2.2, dt);
+          var rtZ = stepSpring1D(anim.rosTopZ, rosTargetZ, 18.0, 2.2, dt);
+          var rbX = stepSpring1D(anim.rosBotX, -rtX * 0.55 + rosTargetX * 0.9, 13.0, 1.8, dt);
+          var rbZ = stepSpring1D(anim.rosBotZ, -rtZ * 0.55 + rosTargetZ * 0.9, 13.0, 1.8, dt);
+          rosary.topPivot.rotation.set(clamp(rtX, -0.55, 0.55), 0.18 + Math.sin(t * 0.7) * 0.08, clamp(rtZ, -0.50, 0.50));
+          rosary.botPivot.rotation.set(clamp(rbX, -0.70, 0.70), 0.0, clamp(rbZ, -0.65, 0.65));
+
+          /* --- 7. CÁMARA ORBITAL AMORTIGUADA --- */
+          var kCam = 1.0 - Math.exp(-dt * 9.0);
+          orbit.azimuth = lerp(orbit.azimuth, orbit.tAzimuth, kCam);
+          orbit.polar = lerp(orbit.polar, orbit.tPolar, kCam);
+          orbit.distance = lerp(orbit.distance, orbit.tDistance, kCam);
+          orbit.targetY = lerp(orbit.targetY, orbit.tTargetY, kCam);
+
+          var sinP = Math.sin(orbit.polar);
+          camera.position.set(
+            comX + orbit.distance * sinP * Math.sin(orbit.azimuth),
+            orbit.targetY + orbit.distance * Math.cos(orbit.polar),
+            comZ + orbit.distance * sinP * Math.cos(orbit.azimuth)
+          );
+          camera.lookAt(comX, orbit.targetY, comZ);
+
+          renderer.render(scene, camera);
+        }
+
+        animate();
+      }
+
+      function start() {
+        loadThree(0, function () {
+          try {
+            init();
+          } catch (err) {
+            showFatal('Error al inicializar la escena 3D: ' + (err && err.message ? err.message : String(err)));
+          }
+        });
+      }
+
+      if (document.readyState === 'complete') start();
+      else window.addEventListener('load', start);
+    })();
+  </script>
+</body>
+</html>

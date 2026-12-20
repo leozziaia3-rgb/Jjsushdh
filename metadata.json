@@ -1,0 +1,6 @@
+{
+  "name": "UMBRA — Terror en el Bosque",
+  "description": "Juego de terror hiperrealista de mundo abierto en 3D con materiales PBR avanzados, iluminación dinámica, animaciones articuladas y controles táctiles para móvil.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
